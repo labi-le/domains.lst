@@ -340,6 +340,31 @@ running, `youtube.com` 200, `google.com` 200, `github.com` 200, `googlevideo`
 only arm that went above the ceiling (25/45, still inside noise), so this is
 about covering clients without TCP timestamps, not about raising the rate.
 
+## Retest 2026-12-06
+
+Same setup, three weeks later. `googlevideo` still passes on 6-7 of every 8-12
+range requests, but the failures now return in about 0.1 s instead of sitting on
+a silent 8 s timeout - the extra `tcp_ack`/`tcp_md5` fooling makes the server
+answer with a reset instead of nothing, so the player retries immediately.
+
+What was tried this round and did not work:
+
+- **Fail-fast RST through the `circular` orchestrator.** The idea was to have
+  `standard_failure_detector` notice the retransmitted ClientHello and send an
+  RST after one or two retransmissions (`circular:fails=99:retrans=1:reset=1`),
+  turning a stall into an immediate reconnect. nfqws2 v1.0.6 does not run it:
+  the debug log has no `circular` or `standard_failure_detector` lines at all,
+  and with a deliberately silent server the only output is
+  `nfq_handle_packet result -1, errno 0 : No error information`. The connection
+  stalls for the full timeout. Not usable in this build.
+- **QUIC.** Forced HTTP/3 to `googlevideo` (`curl --http3-only`) times out on
+  every cache, while `www.google.com` and `i.ytimg.com` complete a QUIC
+  handshake, so the ISP drops QUIC to the video hosts specifically. Phones try
+  QUIC first and fall back; nothing zapret does changes that.
+- **Routing YouTube through the VPN** was measured and works (6/6 ranges,
+  2.7-5.0 MB/s, RTT 32 ms), but was rejected in favour of keeping the work at
+  the zapret level, so `custom-set.txt` and the `vpn` rule set are unchanged.
+
 ## Diagnosing the next one
 
 The symptom to recognise is an application that works while one class of its
