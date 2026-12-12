@@ -365,6 +365,51 @@ What was tried this round and did not work:
   2.7-5.0 MB/s, RTT 32 ms), but was rejected in favour of keeping the work at
   the zapret level, so `custom-set.txt` and the `vpn` rule set are unchanged.
 
+## Retest 2026-12-12
+
+The window got worse: about half of all `googlevideo` connections stall for the
+full 8 s again, so the day was spent on the strategies published in the
+meantime. `nfqws2-keenetic` was upgraded 1.3.2 -> 1.5.3 (nfqws2 v1.0.6 ->
+v1.0.8); `/root/nfqws-backup-132/` holds the old binary, lua and configs. The
+production profile was left untouched and keeps working across the upgrade.
+
+The lead was [Flowseal/zapret-discord-youtube
+v2.0.0](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0),
+published 2026-12-03, which moved to the zapret2 core and added `ALT14`,
+`FAKE TLS AUTO ALT4` and a separate "Youtube WS" mode built on `wssize` for
+`googlevideo`. Every one of them was ported to the router and measured in the
+same window, one 1 MB range request at a time, 8 s timeout:
+
+| arm | what it does | result |
+|---|---|---|
+| production | `hostfakesplit:host=www.google.com` + `tcp_ack=-66000` + `tcp_seq`/`tcp_ts`/`tcp_md5` | **9/15**, 3.8 MB/s |
+| ALT12-2.0 | the same `hostfakesplit`, fooling trimmed to `tcp_ts` + `ip_id` only | 4/15 |
+| ALT14 | `fake:zero4` + fake TLS with `tls_mod=rnd,dupsid,sni=www.google.com` + `multidisorder:pos=1,sld+2,midsld+2,endhost-3` | 0/8 |
+| Youtube WS | `wssize_first_retry` + `wssize_compensate` + `wssize:wsize=1:scale=1`, `multidisorder:pos=1,midsld-1` | 0/15 |
+| WS + ALT14 | both profiles, WS first for `googlevideo` | 0/15 |
+
+ALT14 wants a `fake_default_tls` blob that does not exist in v1.0.8, so the
+generated-ClientHello fake was approximated with `tls_google` plus `tls_mod`;
+that approximation is what fails, not necessarily the idea. The WS mode as
+published zeroes the connection outright on this path, most likely because the
+winws-only `--wf-tcp-empty` and the `--payload=all --in-range=-s1` window do not
+carry over to nfqws2 unchanged.
+
+QUIC got its own test, since v2.0.0 pads QUIC Initials with
+`udplen:increment=32:min=1200:max=1300`:
+
+| arm | result |
+|---|---|
+| production QUIC profile | 1/6 handshakes |
+| `quic_google2/3` fakes + `udplen` padding | 0/6 |
+
+So QUIC to `googlevideo` is not dead outright, just heavily lossy, and padding
+does not move it.
+
+Conclusion: none of the new strategies beats the production profile on this ISP.
+The two extra fooling options (`tcp_ack=-66000`, `tcp_md5`) are load-bearing -
+removing them, as the new ALT12 does, halves the success rate.
+
 ## Diagnosing the next one
 
 The symptom to recognise is an application that works while one class of its
