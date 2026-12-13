@@ -63,6 +63,7 @@ ensure_table() {
   nft add set inet "$TABLE" ytbad '{ type ipv4_addr; flags timeout; timeout 30m; }' 2>/dev/null || true
   nft add chain inet "$TABLE" pre '{ type filter hook prerouting priority -160; policy accept; }' 2>/dev/null || true
   nft add chain inet "$TABLE" post '{ type nat hook postrouting priority 99; policy accept; }' 2>/dev/null || true
+  restore_ipmap
 }
 
 table_delete() {
@@ -117,6 +118,13 @@ ipmap_put() {
   printf '%s %s %s\n' "$1" "$2" "$(date +%s)" >> "$IPMAP"
 }
 
+ipmap_drop() {
+  [ -f "$IPMAP" ] || return 0
+  awk -v ip="$1" '$1==ip{f=1} END{exit !f}' "$IPMAP" 2>/dev/null || return 0
+  awk -v ip="$1" '$1!=ip' "$IPMAP" > "$IPMAP.t" 2>/dev/null &&
+    cat "$IPMAP.t" > "$IPMAP" && rm -f "$IPMAP.t"
+}
+
 first_unbad_ip() {
   _bad=$(set_ips ytbad | tr '\n' ' ')
   set_ips yt4 | awk -v bad="$_bad" '
@@ -132,10 +140,29 @@ ref_ip() {
 
 restore_ipmap() {
   [ -f "$IPMAP" ] || return 0
-  awk -v now="$(date +%s)" '(now-$3) < 3600 {print $1, $2}' "$IPMAP" |
-    while read -r _i _c; do
-      add_ip "ytp$_c" "$_i"
-    done
+  _e0=$(set_ips ytp0)
+  _e1=$(set_ips ytp1)
+  # nothing to do only when both class sets are already populated
+  [ -z "$_e0" ] || [ -z "$_e1" ] || return 0
+  _bad=$(set_ips ytbad | tr '\n' ' ')
+  _pairs=$(awk -v now="$(date +%s)" -v bad="$_bad" -v e0="${_e0:+1}" -v e1="${_e1:+1}" '
+    BEGIN { n = split(bad, a, " "); for (i = 1; i <= n; i++) B[a[i]] = 1 }
+    /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ / && ($2 == "0" || $2 == "1") && (now - $3) < 3600 {
+      if (($2 == "0" && e0 != "") || ($2 == "1" && e1 != "")) next
+      k = $1
+      if (!(k in TS) || $3 > TS[k]) { TS[k] = $3; CL[k] = $2 }
+    }
+    END { for (k in TS) if (!(k in B)) print k, CL[k] }' "$IPMAP" 2>/dev/null)
+  [ -n "$_pairs" ] || return 0
+  set -- $_pairs
+  _added=0
+  while [ $# -ge 2 ]; do
+    add_ip "ytp$2" "$1"
+    _added=$((_added + 1))
+    shift 2
+  done
+  [ "$_added" -gt 0 ] && log "restore ipmap added=$_added"
+  return 0
 }
 
 ipmap_prune() {
@@ -272,7 +299,7 @@ discover() {
     _c=$(classify_ip "$_ip")
     case "$_c" in
       u) log "classify ip=$_ip unavailable" ;;
-      ""|bad) add_ip ytbad "$_ip"; log "classify ip=$_ip failed" ;;
+      ""|bad) add_ip ytbad "$_ip"; ipmap_drop "$_ip"; log "classify ip=$_ip failed" ;;
       *) add_ip "ytp$_c" "$_ip"; ipmap_put "$_ip" "$_c"; log "classify ip=$_ip class=$_c" ;;
     esac
     _n=$((_n + 1))
@@ -287,6 +314,10 @@ refresh() {
     log "refresh: no wan, table removed"
     return
   fi
+  _need_apply=0
+  nft list table inet "$TABLE" >/dev/null 2>&1 || _need_apply=1
+  ensure_table
+  nft list chain inet "$TABLE" pre 2>/dev/null | grep -q 'numgen' || _need_apply=1
   _sw=$(state_wan)
   _changed=0; _total=0; _down=0
   if [ -n "$_sw" ] && [ "$_sw" != "$_wan" ]; then
@@ -387,7 +418,7 @@ refresh() {
     log "WATCHDOG no usable blocks, table removed"
     return
   fi
-  if [ "$_changed" = 1 ]; then
+  if [ "$_changed" = 1 ] || [ "$_need_apply" = 1 ]; then
     apply_rules "$_wan"
   fi
   log "refresh ok=$_n down=$_down changed=$_changed"
