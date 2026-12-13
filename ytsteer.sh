@@ -1,0 +1,515 @@
+#!/bin/sh
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+TABLE=ytsteer
+LOG=/var/log/ytsteer.log
+STATE=/root/ytsteer.state
+IPMAP=/root/ytsteer.ipmap
+LAN=${LAN:-192.168.1.0/24}
+LANIF=${LANIF:-br-lan}
+WANIF=${WANIF:-wan}
+SNI=${SNI:-steer.googlevideo.com}
+BLOCKS=${BLOCKS:-"51200 51264 51328 51392 51456 51520 51584 51648 51712 51776 51840 51904 51968 52032 52096 52160"}
+LOOP_SECS=5
+REFRESH_TICKS=12
+MAXIP=4
+
+log() {
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
+  n=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+  if [ "${n:-0}" -gt 262144 ]; then
+    tail -n 800 "$LOG" > "$LOG.t" 2>/dev/null && cat "$LOG.t" > "$LOG" && rm -f "$LOG.t"
+  fi
+}
+
+wanip() {
+  ip -4 route get 1.1.1.1 2>/dev/null |
+    awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1);exit}}'
+}
+
+probe() {
+  curl -sk -o /dev/null --max-time 3 --resolve "$SNI:443:$1" --local-port "$2" \
+    -w '%{http_code} %{time_total}' "https://$SNI/" 2>/dev/null || true
+}
+
+bit_pass() {
+  _ip=$1; _b=$2; _bit=$3; _slot=$4; _n=0
+  while [ "$_n" -lt 8 ]; do
+    _j=$(( (_slot + _n) % 32 ))
+    _p=$(( _b + _bit * 4 + 8 * (_j / 4) + (_j % 4) ))
+    _r=$(probe "$_ip" "$_p")
+    _c=${_r% *}; _t=${_r#* }
+    [ -n "$_c" ] || _c=000
+    [ -n "$_t" ] || _t=0
+    _v=$(awk -v c="$_c" -v t="$_t" 'BEGIN{
+      if (t+0 < 0.05) { print "r"; exit }
+      if (c != "000") { print "1"; exit }
+      if (t+0 >= 1.0) { print "0"; exit }
+      print "1" }')
+    case "$_v" in
+      r) _n=$((_n+1)) ;;
+      *) echo "$_v"; return ;;
+    esac
+  done
+  echo u
+}
+
+ensure_table() {
+  nft add table inet "$TABLE" 2>/dev/null || true
+  nft add set inet "$TABLE" yt4 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
+  nft add set inet "$TABLE" ytp0 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
+  nft add set inet "$TABLE" ytp1 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
+  nft add set inet "$TABLE" ytbad '{ type ipv4_addr; flags timeout; timeout 30m; }' 2>/dev/null || true
+  nft add chain inet "$TABLE" pre '{ type filter hook prerouting priority -160; policy accept; }' 2>/dev/null || true
+  nft add chain inet "$TABLE" post '{ type nat hook postrouting priority 99; policy accept; }' 2>/dev/null || true
+}
+
+table_delete() {
+  nft delete table inet "$TABLE" 2>/dev/null || true
+}
+
+set_ips() {
+  nft list set inet "$TABLE" "$1" 2>/dev/null | awk '
+    { while (match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        print substr($0, RSTART, RLENGTH)
+        $0 = substr($0, RSTART + RLENGTH) } }'
+}
+
+add_ip() {
+  nft add element inet "$TABLE" "$1" "{ $2 }" 2>/dev/null || true
+}
+
+state_g() { awk -v b="$1" '$1==b{print $2}' "$STATE" 2>/dev/null; }
+state_status() { awk -v b="$1" '$1==b{print $3}' "$STATE" 2>/dev/null; }
+state_wan() { awk '$1=="wan"{print $2}' "$STATE" 2>/dev/null; }
+
+state_set() {
+  awk -v b="$1" -v g="$2" -v s="$3" '
+    $1==b { print b" "g" "s; next }
+    { print }' "$STATE" > "$STATE.t" 2>/dev/null &&
+    cat "$STATE.t" > "$STATE" && rm -f "$STATE.t"
+}
+
+set_state_wan() {
+  awk -v w="$1" '$1=="wan"{print "wan " w; next} {print}' "$STATE" > "$STATE.t" 2>/dev/null &&
+    cat "$STATE.t" > "$STATE" && rm -f "$STATE.t"
+}
+
+usable() { awk '$1 ~ /^[0-9]+$/ && $3=="ok" {print $1, $2}' "$STATE" 2>/dev/null; }
+
+state_blocks() {
+  _c=$(awk '$1 ~ /^[0-9]+$/{n++} END{print n+0}' "$STATE" 2>/dev/null)
+  echo "${_c:-0}"
+}
+
+usable_count() {
+  _c=$(awk '$1 ~ /^[0-9]+$/ && $3=="ok"{n++} END{print n+0}' "$STATE" 2>/dev/null)
+  echo "${_c:-0}"
+}
+
+ipmap_class() {
+  awk -v ip="$1" -v now="$(date +%s)" '
+    $1==ip && (now-$3) < 7200 { c=$2 } END{ if (c!="") print c }' "$IPMAP" 2>/dev/null
+}
+
+ipmap_put() {
+  printf '%s %s %s\n' "$1" "$2" "$(date +%s)" >> "$IPMAP"
+}
+
+first_unbad_ip() {
+  _bad=$(set_ips ytbad | tr '\n' ' ')
+  set_ips yt4 | awk -v bad="$_bad" '
+    BEGIN { n = split(bad, a, " ") }
+    { for (i = 1; i <= n; i++) if (a[i] == $1) next; print; exit }'
+}
+
+ref_ip() {
+  awk -v c="$1" -v now="$(date +%s)" '
+    $2==c && (now-$3)<7200 { if ($3>=best) { best=$3; ip=$1 } }
+    END { if (ip!="") print ip }' "$IPMAP" 2>/dev/null
+}
+
+restore_ipmap() {
+  [ -f "$IPMAP" ] || return 0
+  awk -v now="$(date +%s)" '(now-$3) < 3600 {print $1, $2}' "$IPMAP" |
+    while read -r _i _c; do
+      add_ip "ytp$_c" "$_i"
+    done
+}
+
+ipmap_prune() {
+  [ -f "$IPMAP" ] || return 0
+  awk -v now="$(date +%s)" '(now-$3) < 7200' "$IPMAP" > "$IPMAP.t" 2>/dev/null &&
+    cat "$IPMAP.t" > "$IPMAP" && rm -f "$IPMAP.t"
+}
+
+apply_rules() {
+  _wan=$1
+  [ -n "$_wan" ] || return 1
+  set -- $(usable)
+  _n=$(( $# / 2 ))
+  if [ "$_n" -lt 1 ]; then
+    log "apply: no usable blocks"
+    return 1
+  fi
+  {
+    echo "flush chain inet $TABLE pre"
+    echo "flush chain inet $TABLE post"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
+    _i=0
+    while [ $# -ge 2 ]; do
+      _b=$1; _g=$2; shift 2
+      _i=$((_i + 1))
+      _c0=$(( _b + 4 * _g ))
+      _c1=$(( _b + 4 * (1 - _g) ))
+      echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct mark $_i counter snat ip to $_wan:$_c0-$((_c0+3))"
+      echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct mark $_i counter snat ip to $_wan:$_c1-$((_c1+3))"
+    done
+  } | nft -f - || { log "apply: nft batch failed"; return 1; }
+  log "applied blocks=$_n wan=$_wan"
+  return 0
+}
+
+learn_g() {
+  _ip=$1; _cls=$2
+  _wan=$(wanip)
+  _slot=0
+  _t=$STATE.new
+  printf 'wan %s\nts %s\n' "$_wan" "$(date +%s)" > "$_t"
+  for _b in $BLOCKS; do
+    _p0=$(bit_pass "$_ip" "$_b" 0 "$_slot")
+    _p1=$(bit_pass "$_ip" "$_b" 1 "$_slot")
+    _slot=$(( (_slot + 1) % 4 ))
+    if [ "$_p0" = 1 ] && [ "$_p1" = 0 ]; then _mc=0
+    elif [ "$_p0" = 0 ] && [ "$_p1" = 1 ]; then _mc=1
+    else _mc=X; fi
+    case "$_mc" in
+      X) printf '%s 0 down\n' "$_b" >> "$_t" ;;
+      *) printf '%s %s ok\n' "$_b" "$(( _mc ^ _cls ))" >> "$_t" ;;
+    esac
+  done
+  _n=$(awk '$3=="ok"{n++} END{print n+0}' "$_t" 2>/dev/null)
+  if [ "${_n:-0}" -lt 4 ]; then
+    rm -f "$_t"
+    log "learn ip=$_ip class=$_cls ok_blocks=${_n:-0} rejected"
+    return 1
+  fi
+  cat "$_t" > "$STATE"; rm -f "$_t"
+  log "learn ip=$_ip class=$_cls ok_blocks=$_n"
+  return 0
+}
+
+learn_candidates() {
+  for _cand in "0:$(ref_ip 0)" "1:$(ref_ip 1)"; do
+    _cl=${_cand%%:*}; _ci=${_cand#*:}
+    [ -n "$_ci" ] || continue
+    if learn_g "$_ci" "$_cl"; then
+      add_ip "ytp$_cl" "$_ci"; ipmap_put "$_ci" "$_cl"
+      apply_rules "$(wanip)"
+      return 0
+    fi
+  done
+  _ip=$(first_unbad_ip)
+  [ -n "$_ip" ] || return 1
+  nft flush set inet "$TABLE" ytp0 2>/dev/null || true
+  nft flush set inet "$TABLE" ytp1 2>/dev/null || true
+  : > "$IPMAP"
+  log "phase reset: no known-class edge, ipmap cleared"
+  if learn_g "$_ip" 0; then
+    add_ip ytp0 "$_ip"; ipmap_put "$_ip" 0
+    apply_rules "$(wanip)"
+    return 0
+  fi
+  add_ip ytbad "$_ip"
+  return 1
+}
+
+pick_pair() {
+  awk -v n="${1##*.}" '
+    $1 ~ /^[0-9]+$/ && $3=="ok" { i++; b[i]=$1; g[i]=$2; c=i }
+    END { if (c>0) { k=(n%c)+1; print b[k], g[k] } }' "$STATE" 2>/dev/null
+}
+
+classify_ip() {
+  _ip=$1
+  _pair=$(pick_pair "$_ip")
+  [ -n "$_pair" ] || return 1
+  set -- $_pair
+  _b=$1; _g=$2
+  _slot=$(( (${_ip##*.} * 7 + $(date +%s)) % 32 ))
+  _p0=$(bit_pass "$_ip" "$_b" 0 "$_slot")
+  _p1=$(bit_pass "$_ip" "$_b" 1 "$_slot")
+  if [ "$_p0" = u ] || [ "$_p1" = u ]; then echo u; return 0; fi
+  if [ "$_p0" = 1 ] && [ "$_p1" = 0 ]; then _c=0
+  elif [ "$_p0" = 0 ] && [ "$_p1" = 1 ]; then _c=1
+  else echo bad; return 0; fi
+  echo "$(( _c ^ _g ))"
+}
+
+discover() {
+  _slot=$1
+  [ "$(usable_count)" -ge 1 ] || return 0
+  _seen=$(set_ips yt4)
+  [ -n "$_seen" ] || return 0
+  _k0=$(set_ips ytp0); _k1=$(set_ips ytp1); _kb=$(set_ips ytbad)
+  _n=0
+  for _ip in $_seen; do
+    [ "$_n" -ge "$MAXIP" ] && break
+    _skip=0
+    for _x in $_k0 $_k1 $_kb; do
+      [ "$_x" = "$_ip" ] && { _skip=1; break; }
+    done
+    [ "$_skip" = 1 ] && continue
+    _c=$(ipmap_class "$_ip")
+    if [ -n "$_c" ]; then
+      add_ip "ytp$_c" "$_ip"
+      ipmap_put "$_ip" "$_c"
+      log "restore ip=$_ip class=$_c"
+      continue
+    fi
+    _c=$(classify_ip "$_ip")
+    case "$_c" in
+      u) log "classify ip=$_ip unavailable" ;;
+      ""|bad) add_ip ytbad "$_ip"; log "classify ip=$_ip failed" ;;
+      *) add_ip "ytp$_c" "$_ip"; ipmap_put "$_ip" "$_c"; log "classify ip=$_ip class=$_c" ;;
+    esac
+    _n=$((_n + 1))
+  done
+}
+
+refresh() {
+  _slot=${1:-0}
+  _wan=$(wanip)
+  if [ -z "$_wan" ]; then
+    table_delete
+    log "refresh: no wan, table removed"
+    return
+  fi
+  _sw=$(state_wan)
+  _changed=0; _total=0; _down=0
+  if [ -n "$_sw" ] && [ "$_sw" != "$_wan" ]; then
+    set_state_wan "$_wan"
+    _changed=1
+    log "refresh: wan changed $_sw -> $_wan"
+  fi
+  _r0=$(ref_ip 0)
+  _r1=$(ref_ip 1)
+  [ -n "$_r0" ] || _r0=$(set_ips ytp0 | awk 'NR==1')
+  [ -n "$_r1" ] || _r1=$(set_ips ytp1 | awk 'NR==1')
+  [ -f "$STATE" ] || return 0
+  _a0=1; _a1=1
+  for _b in $BLOCKS; do
+    _g=$(state_g "$_b")
+    [ -n "$_g" ] || continue
+    _total=$((_total + 1))
+    _ev0=skip; _ev1=skip; _u0=0; _u1=0
+    if [ -n "$_r0" ] && [ "$_a0" = 1 ]; then
+      _x=$(bit_pass "$_r0" "$_b" "$_g" "$_slot")
+      case "$_x" in
+        1) _ev0=same ;;
+        u) _u0=1; _ev0=none ;;
+        *)
+          _x=$(bit_pass "$_r0" "$_b" "$((1-_g))" "$_slot")
+          case "$_x" in
+            1) _ev0=flip ;;
+            u) _u0=1; _ev0=none ;;
+            *) _ev0=none ;;
+          esac
+          ;;
+      esac
+    fi
+    if [ -n "$_r1" ] && [ "$_a1" = 1 ]; then
+      _x=$(bit_pass "$_r1" "$_b" "$((1-_g))" "$_slot")
+      case "$_x" in
+        1) _ev1=same ;;
+        u) _u1=1; _ev1=none ;;
+        *)
+          _x=$(bit_pass "$_r1" "$_b" "$_g" "$_slot")
+          case "$_x" in
+            1) _ev1=flip ;;
+            u) _u1=1; _ev1=none ;;
+            *) _ev1=none ;;
+          esac
+          ;;
+      esac
+    fi
+    case "$_ev0:$_ev1" in
+      flip:flip)
+        _g=$((1 - _g)); state_set "$_b" "$_g" ok; _changed=1
+        log "block=$_b flip g=$_g (both refs)"
+        ;;
+      flip:same)
+        log "reclass ref=$_r0 0->1"
+        add_ip ytp1 "$_r0"; ipmap_put "$_r0" 1; _a0=0
+        ;;
+      same:flip)
+        log "reclass ref=$_r1 1->0"
+        add_ip ytp0 "$_r1"; ipmap_put "$_r1" 0; _a1=0
+        ;;
+      flip:skip|flip:none)
+        _g=$((1 - _g)); state_set "$_b" "$_g" ok; _changed=1
+        log "block=$_b flip g=$_g (single ref)"
+        ;;
+      none:none)
+        if [ "$_u0" = 1 ] || [ "$_u1" = 1 ]; then
+          log "block=$_b probe unavailable"
+        else
+          [ "$(state_status "$_b")" = ok ] && log "block=$_b down"
+          state_set "$_b" "$_g" down; _down=$((_down + 1))
+        fi
+        ;;
+      *:same|same:*)
+        [ "$(state_status "$_b")" != ok ] && { state_set "$_b" "$_g" ok; _changed=1; log "block=$_b up"; }
+        ;;
+    esac
+  done
+  if [ "$_total" -gt 0 ] && [ "$_down" -eq "$_total" ]; then
+    _ip=$(first_unbad_ip)
+    if [ -n "$_ip" ] && [ "$_ip" != "$_r0" ] && [ "$_ip" != "$_r1" ]; then
+      _c=$(classify_ip "$_ip")
+      case "$_c" in
+        0|1)
+          add_ip "ytp$_c" "$_ip"; ipmap_put "$_ip" "$_c"
+          log "refs dead, new ref=$_ip class=$_c"
+          return
+          ;;
+      esac
+    fi
+    table_delete
+    log "WATCHDOG all blocks down, table removed"
+    return
+  fi
+  _n=$(usable_count)
+  if [ "$_n" -lt 1 ]; then
+    table_delete
+    log "WATCHDOG no usable blocks, table removed"
+    return
+  fi
+  if [ "$_changed" = 1 ]; then
+    apply_rules "$_wan"
+  fi
+  log "refresh ok=$_n down=$_down changed=$_changed"
+}
+
+dnsmasq_on() {
+  _l='nftset=/googlevideo.com/4#inet#ytsteer#yt4'
+  awk -v l="$_l" '$0==l{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null && return 0
+  cp /etc/dnsmasq.conf "/etc/dnsmasq.conf.ytsteer.bak" 2>/dev/null || true
+  printf '%s\n' "$_l" >> /etc/dnsmasq.conf
+  /etc/init.d/dnsmasq restart
+  log "dnsmasq nftset enabled"
+}
+
+dnsmasq_off() {
+  awk '/inet#ytsteer#yt4/{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null || return 0
+  awk '!/inet#ytsteer#yt4/' /etc/dnsmasq.conf > /tmp/dnsmasq.conf.yt.tmp &&
+    cat /tmp/dnsmasq.conf.yt.tmp > /etc/dnsmasq.conf
+  rm -f /tmp/dnsmasq.conf.yt.tmp
+  /etc/init.d/dnsmasq restart
+  log "dnsmasq nftset disabled"
+}
+
+seed() {
+  _h=$1
+  [ -n "$_h" ] || return 0
+  nslookup "$_h" 127.0.0.1 >/dev/null 2>&1 || true
+}
+
+daemon() {
+  ensure_table
+  log "daemon start"
+  _wan=$(wanip)
+  if [ -n "$_wan" ] && [ "$(usable_count)" -ge 1 ]; then
+    restore_ipmap
+    apply_rules "$_wan" && log "state loaded, no learn"
+    refresh 0
+  fi
+  _tick=0
+  while :; do
+    if ! nft list table inet "$TABLE" >/dev/null 2>&1; then
+      ensure_table
+      log "table recreated"
+      _w=$(wanip)
+      [ -n "$_w" ] && [ "$(usable_count)" -ge 1 ] && apply_rules "$_w"
+    fi
+    _wan=$(wanip)
+    if [ -z "$_wan" ]; then
+      table_delete
+      sleep "$LOOP_SECS"
+      continue
+    fi
+    _n=$(usable_count)
+    if [ "$_n" -lt 1 ] && [ "$(state_blocks)" -eq 0 ]; then
+      learn_candidates
+    fi
+    sleep "$LOOP_SECS"
+    _tick=$((_tick + 1))
+    _wan=$(wanip)
+    if [ -z "$_wan" ]; then
+      table_delete
+      continue
+    fi
+    if [ $((_tick % REFRESH_TICKS)) -eq 0 ]; then
+      refresh $(( (_tick / REFRESH_TICKS) % 4 ))
+      ipmap_prune
+    fi
+    discover "$_tick"
+  done
+}
+
+cmd_status() {
+  nft list table inet "$TABLE" 2>&1 || true
+  echo "--- sets"
+  for s in yt4 ytp0 ytp1 ytbad; do
+    echo "$s: $(set_ips "$s" | wc -l)"
+  done
+  echo "--- state"
+  cat "$STATE" 2>/dev/null
+  echo "--- log"
+  tail -n 20 "$LOG" 2>/dev/null
+}
+
+cmd_install() {
+  _host=${1:-}
+  ensure_table
+  dnsmasq_on
+  seed "$_host"
+  /etc/init.d/ytsteer enable
+  /etc/init.d/ytsteer restart
+  log "install host=${_host:-none}"
+  echo "installed"
+}
+
+cmd_remove() {
+  /etc/init.d/ytsteer stop 2>/dev/null || true
+  /etc/init.d/ytsteer disable 2>/dev/null || true
+  table_delete
+  dnsmasq_off
+  log "removed (service disabled, table deleted, dnsmasq line removed)"
+  echo "removed"
+}
+
+cmd_uninstall() {
+  cmd_remove
+  rm -f /root/ytsteer.sh /etc/init.d/ytsteer "$STATE" "$IPMAP"
+  log "uninstalled"
+  echo "uninstalled"
+}
+
+cmd_refresh() {
+  refresh
+  cmd_status >/dev/null 2>&1 || true
+}
+
+case "${1:-}" in
+  daemon) daemon ;;
+  install) shift; cmd_install "${1:-}" ;;
+  remove) cmd_remove ;;
+  uninstall) cmd_uninstall ;;
+  refresh) cmd_refresh ;;
+  status) cmd_status ;;
+  table-delete) table_delete ;;
+  *) echo "usage: $0 install [host]|remove|uninstall|status|refresh|table-delete|daemon" >&2; exit 2 ;;
+esac

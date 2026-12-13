@@ -490,6 +490,52 @@ per-connection ceiling. Nothing does.
 - Removing `tcp_ack=-66000` (the noack suspect from the 2026-12-06 DPI update
   report) changes nothing: 7/10 rounds against production's 8/10.
 
+## Source-port steering, 2026-12-13
+
+The per-flow randomness of the retests above had a rule. For a fresh TCP flow
+to a `googlevideo` edge the ISP checks bit 2 of the *wire* source port against
+a value derived from the destination and silently drops the flow when they
+disagree:
+
+    bit2(p) = (p >> 2) & 1      pass iff bit2(src_port) == C(dst_ip, block)
+    block   = src_port >> 6
+
+`C` is not global: one of two complementary classes per destination IP,
+flipped per 64-port block, so a port guess matches half the time - the ~50%
+seen all along. An IP's class cannot be predicted from its address; it is
+probed by two 3 s TLS probes to a fixed fake name forced to that IP with
+`--resolve` and `--local-port`. A pass answers in 0.1-0.3 s, a drop is
+silence. Because the decision is per flow and per destination, every earlier
+"random" result was deterministic: `C` was unchanged and each retry landed
+in another block.
+
+Steering chooses the wire port only; nfqws2 still fabricates the ClientHello
+and stays required (with it stopped the same steered flows fail 0/8). The
+table is `table inet ytsteer` with four sets (`yt4` dns feed, `ytp0`/`ytp1`
+the two classes, `ytbad` unusable): `pre` (mangle-10) marks each new LAN flow
+to a classified edge with `numgen inc mod 16`, and `post` (srcnat-1) SNATs
+the matching class to its 4-port chunk, whose `bit2` is correct by
+construction. Addresses come from dnsmasq via
+`nftset=/googlevideo.com/4#inet#ytsteer#yt4`; the daemon polls `yt4`,
+classifies new edges and refreshes the table every 60 s. `/root/ytsteer.sh
+install` writes that line, installs and enables `/etc/init.d/ytsteer` and
+seeds the set (`status`, `refresh`, `remove`, `uninstall` are the rest). The
+script is `ytsteer.sh` here.
+
+Measured the same day: 40/40 steered ranges, 16/16 controls matching the rule
+both ways, 6/6 concurrent flows on distinct ports and blocks, 90.43 MiB in
+61 s, no collateral (youtube, ytimg, github, google all 200). Each minute the
+daemon probes both reference IPs; if every block fails it deletes the table
+and traffic fails open to plain masquerade, never steering on a guess.
+
+Limits: a client bypassing the router's DNS never enters `yt4` and is not
+steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
+next refresh; 16 blocks x 4 ports = 64 concurrent NAT ports per class, enough
+for playback but not hundreds of new flows. Rollback is `/root/ytsteer.sh
+remove` (stops the daemon, deletes the table, reverts the dnsmasq line). A Lua
+RST watchdog prototype kept off-repo was not deployed: nfqws2 cannot send the
+reset reliably.
+
 ## Diagnosing the next one
 
 The symptom to recognise is an application that works while one class of its
