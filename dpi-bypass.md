@@ -367,48 +367,128 @@ What was tried this round and did not work:
 
 ## Retest 2026-12-12
 
-The window got worse: about half of all `googlevideo` connections stall for the
-full 8 s again, so the day was spent on the strategies published in the
-meantime. `nfqws2-keenetic` was upgraded 1.3.2 -> 1.5.3 (nfqws2 v1.0.6 ->
-v1.0.8); `/root/nfqws-backup-132/` holds the old binary, lua and configs. The
-production profile was left untouched and keeps working across the upgrade.
+A bad window again: about half of the `googlevideo` connections stall for the full
+8 s. `nfqws2-keenetic` was upgraded 1.3.2 -> 1.5.3 (nfqws2 v1.0.6 -> v1.0.8);
+`/root/nfqws-backup-132/` holds the old binary, lua and configs. The production
+profile was left untouched and keeps working across the upgrade.
 
-The lead was [Flowseal/zapret-discord-youtube
-v2.0.0](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0),
-published 2026-12-03, which moved to the zapret2 core and added `ALT14`,
-`FAKE TLS AUTO ALT4` and a separate "Youtube WS" mode built on `wssize` for
-`googlevideo`. Every one of them was ported to the router and measured in the
-same window, one 1 MB range request at a time, 8 s timeout:
+### Strategy corpus, blockcheckw
 
-| arm | what it does | result |
-|---|---|---|
-| production | `hostfakesplit:host=www.google.com` + `tcp_ack=-66000` + `tcp_seq`/`tcp_ts`/`tcp_md5` | **9/15**, 3.8 MB/s |
-| ALT12-2.0 | the same `hostfakesplit`, fooling trimmed to `tcp_ts` + `ip_id` only | 4/15 |
-| ALT14 | `fake:zero4` + fake TLS with `tls_mod=rnd,dupsid,sni=www.google.com` + `multidisorder:pos=1,sld+2,midsld+2,endhost-3` | 0/8 |
-| Youtube WS | `wssize_first_retry` + `wssize_compensate` + `wssize:wsize=1:scale=1`, `multidisorder:pos=1,midsld-1` | 0/15 |
-| WS + ALT14 | both profiles, WS first for `googlevideo` | 0/15 |
+[blockcheckw](https://github.com/rcd27/blockcheckw) v0.12.1 (arm64) was run on
+the router, at the choke point, with the production service stopped for the
+duration. `status` calls both the googlevideo host and `youtube.com`
+`sni_blocked` (`dns_spoofed: false`). `scan` covered 8648 TLS 1.2 strategies
+(397 working) and 4330 TLS 1.3 strategies (20 working); `check` verified 5 of
+130 candidates, all TLS 1.2.
 
-ALT14 wants a `fake_default_tls` blob that does not exist in v1.0.8, so the
-generated-ClientHello fake was approximated with `tls_google` plus `tls_mod`;
-that approximation is what fails, not necessarily the idea. The WS mode as
-published zeroes the connection outright on this path, most likely because the
-winws-only `--wf-tcp-empty` and the `--payload=all --in-range=-s1` window do not
-carry over to nfqws2 unchanged.
+The catch: `check` runs its byte axis on the host root, and the googlevideo root
+answers with a 1.5 KB 404, so those passes are page-sized transfers, not video
+ranges. Ported to our profile shape and measured on 1 MB ranges, interleaved
+with production in the same windows:
 
-QUIC got its own test, since v2.0.0 pads QUIC Initials with
-`udplen:increment=32:min=1200:max=1300`:
+| arm (google.list profile) | block A | block B | median speed |
+|---|---|---|---|
+| `wssize:wsize=1:scale=6` + `fake:fake_default_tls:ip_ttl=1:tls_mod=rnd,dupsid,padencap` + `multidisorder:pos=midsld` | 9/30 | 15/30 | 1.9 MB/s |
+| `wssize:wsize=1:scale=6` + `fake:0x00000000:badsum` + `multisplit:pos=midsld` | 8/30 | - | 1.9 MB/s |
+| `fake:0x00000000:tcp_ack=-66000` + `fake:fake_default_tls:tls_mod=rnd,dupsid` + `multidisorder:pos=1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1` | 7/30 | - | 3.8 MB/s |
+| production `hostfakesplit:host=www.google.com` with the extra fooling | 5/30 | 15/30 | 3.8 MB/s |
 
-| arm | result |
-|---|---|
-| production QUIC profile | 1/6 handshakes |
-| `quic_google2/3` fakes + `udplen` padding | 0/6 |
+Combined over 60 samples the best candidate reaches 40% against production's
+33%, and its speed is below the 2 MB/s bar. No winner; production was kept.
 
-So QUIC to `googlevideo` is not dead outright, just heavily lossy, and padding
-does not move it.
+### Flowseal 2.0.0 strategies
 
-Conclusion: none of the new strategies beats the production profile on this ISP.
-The two extra fooling options (`tcp_ack=-66000`, `tcp_md5`) are load-bearing -
-removing them, as the new ALT12 does, halves the success rate.
+- `ALT12-2.0` trims the fooling to `tcp_ts` + `ip_id` and scores 4/15 against
+  production's 9/15 in the same window: the `tcp_ack=-66000` and `tcp_md5`
+  options are load-bearing.
+- `ALT14` verbatim scores 0/3 in a window where production scores 1/3 -
+  inconclusive rather than a verdict. `fake_default_tls` is a built-in nfqws2
+  blob registered from C (`nfq2/nfqws.c`, constant in `nfq2/params.c`), present
+  in every tagged release back to v0.5, so no blob substitution is needed; the
+  earlier note that it was missing from v1.0.8 was wrong.
+- The "Youtube WS" modes load and run on v1.0.8 without Lua errors, and
+  `wssize_first_retry` does reset the first connection, in 39 ms as designed.
+  With `--retry 3 --retry-all-errors` all three variants still score 0/20:
+  after the reset the hostname sits in the ipcache, the retry's SYN matches
+  the profile, and `wssize:wsize=1:scale=1` rewrites the client window from
+  64240 to 1 (`wsize_rewrite` in the debug log), after which the server goes
+  silent and each retry burns its full 12 s. The family is unusable in this
+  topology.
+- `wssize_fixer`, the new upstream Lua function (master only: 12 feature commits
+  landed after v1.0.8, including this one), was ported as a standalone Lua file
+  and loads on v1.0.8, but scores 0/30: it needs the hostname at SYN time and
+  this topology does not feed `--ipcache-hostname`.
+
+### Fail-fast RST: not available
+
+The idea was to have a failure detector reset a stalled connection after one or
+two retransmissions, so the client retries in ~0.3 s instead of waiting out its
+timeout. With server replies dropped before nfqws2 (a temporary nft rule at
+priority -190, counters confirmed) every arm - production,
+`circular:retrans=1:reset=1`, `retrans=2`, and the native
+`--hostlist-auto-retrans-reset=1` - times out at 12 s. The debug log shows
+`circular` running on the retransmitted ClientHello with no errors, but the
+`standard_failure_detector` lines and the RST never appear. `hostlist-auto`
+cannot fire either for a name that is already in an include hostlist.
+
+### Why ~50% is the ceiling
+
+40 fresh sequential connections to the same host: 21/40 succeed, with 27 runs
+against 20.9 expected for independent draws and lag-1 autocorrelation -0.33.
+Outcomes alternate more than chance; there are no time bursts. The DPI decision
+is per connection (its own hash of the flow), so a fresh retry flips the result
+immediately and waiting does not help. Across the ~13k strategies scanned by
+blockcheckw and the arms tested by hand, none moved the per-connection odds.
+
+Client retries recover everything: with `curl -L --retry 3 --retry-all-errors`
+production reached 20/20 in the same window, paying 12 s for every stalled
+attempt (median time to success 13.3 s). The lag is the client's TCP timeout,
+not the desync, and nfqws2 has no way to shorten it - the RST detectors above
+never fire.
+
+### The conf.local patch is inert
+
+`nfqws2/init.d` in this repository is upstream v1.3.1 plus a local patch that
+sources `$CONFFILE.local` and adds `NFQWS_ARGS_LOCAL`. Upstream never did: the
+1.3.x scripts source `$CONFFILE` plus an optional `$CONFFILE.run`, while 1.5.3
+sources `$CONFFILE` plus `$RUNFILE` (`/var/run/nfqws2.conf.run`), and the
+router has run upstream scripts throughout. The `xn--p1ai` profile in
+`nfqws2/nfqws2.conf.local` has therefore never been applied. Moving it into
+`NFQWS_ARGS_CUSTOM` would be a new change to live behaviour, not a restore; it
+was left alone.
+
+## Retest 2026-12-13: the external record
+
+ntc.party and Flowseal 2.0.0 were surveyed for anything that beats the ~50%
+per-connection ceiling. Nothing does.
+
+- ntc.party reproduces the symptom word for word ("пробиваются рандомно с ~50%
+  вероятностью", t26415/196). Every "95 из 100" claim there measures a 31-byte
+  response at 0 KB/s (screenshot in t26445/34); nobody reports numbers on
+  megabyte ranges. The forum's own conclusion is "wait 24 h" and "only warp/vpn".
+- Flowseal has nothing newer than 2.0.0. Its `Youtube WS` mode is the only
+  YouTube-specific mechanism in the project, and a corrected OpenWrt port
+  (`ip_id=rnd`, `--ipcache-hostname=1`, lua-inits first, full-flow queue, plus
+  the forum's nftables `tcp window set 65535` restore and the `--out-range=n5-`
+  cutoff variants with and without `wssize_first_retry`) delivered zero bytes:
+  0/48 attempts against production's 8-10 of 10 rounds. The pcap shows the
+  window restore working - the client's ACK carries 32256, the server sees a
+  64 KB window - and the transfer still dies, so the window is not what limits
+  this path.
+- The queue on this router is bounded by design: the init script queues
+  `connbytes 1:64` outbound and `1:15` inbound packets per connection and then
+  lets the flow out. Replacing that with a full-flow queue for 443 changes
+  nothing measurable.
+- The failure is per flow, not per destination. Five concurrent connections to
+  one cache IP (173.194.160.131) in the same second gave 12 of 25 successes,
+  and every `rr*---sn-*` name carries exactly one A record while a real
+  playback uses one of them - there is no set of bad IPs to filter in DNS. A
+  failing attempt hangs either before the SYN-ACK (router-local runs,
+  `connect 0.000 s`) or after it with the ClientHello unanswered (from the LAN,
+  `connect 0.033 s`, `appconnect 0`), and a retry to the same IP succeeds in
+  0.24 s. nfqws2 cannot shorten that wait - the RST detectors never fire.
+- Removing `tcp_ack=-66000` (the noack suspect from the 2026-12-06 DPI update
+  report) changes nothing: 7/10 rounds against production's 8/10.
 
 ## Diagnosing the next one
 

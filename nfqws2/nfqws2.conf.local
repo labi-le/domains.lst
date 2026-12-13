@@ -1,7 +1,10 @@
 # Extra nfqws2 profiles kept outside nfqws2.conf: nfqws-menu replaces that file
-# wholesale when a strategy is applied. Sourced by /etc/init.d/nfqws2-keenetic,
-# NFQWS_ARGS_LOCAL is appended to NFQWS_ARGS_CUSTOM with one --new between them.
-#
+# wholesale when a strategy is applied. Nothing loads this file today: the
+# deployed init script is upstream and sources only nfqws2.conf and
+# nfqws2.conf.run. The NFQWS_ARGS_LOCAL support lives in this repository's
+# nfqws2/init.d, which is a local patch that was never installed. To make these
+# profiles live, move them into NFQWS_ARGS_CUSTOM in nfqws2.conf.
+
 # The ISP cuts some .рф hosts after a few KB on the direct path (the same
 # Cloudflare IP with another SNI is unaffected). The package's lists/exclude.list
 # drops the whole xn--p1ai zone from desync, which keeps the catch-all profile

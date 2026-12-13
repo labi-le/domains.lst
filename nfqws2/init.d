@@ -1,4 +1,9 @@
 #!/bin/sh /etc/rc.common
+# Local patch on upstream v1.3.1, never deployed. Upstream 1.3.2 and 1.5.3 do
+# not source $CONFFILE.local and do not define NFQWS_ARGS_LOCAL; the router runs
+# the upstream script. Keep this file only as a record of the intended
+# extension, not as a description of live behaviour.
+
 # Openwrt procd script: https://openwrt.org/docs/guide-developer/procd-init-script-example
 
 USE_PROCD=1
