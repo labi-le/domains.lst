@@ -15,7 +15,7 @@ history only.
 - `pbr` -> router `/etc/init.d/pbr`
 - `proxy-ctl.sh` -> router `/root/proxy-ctl.sh`
 - `ytsteer.sh` -> router `/root/ytsteer.sh`
-- `ytsteer.sh install` also installs router `/etc/init.d/ytsteer` and the dnsmasq `nftset=` line
+- `ytsteer.sh install` also installs router `/etc/init.d/ytsteer` and the dnsmasq `nftset=` lines
 - `shell.nix` -> local dev shell for validation and config deploy helpers
 - `fetch-murmur.sh` -> downloads the release binary, compresses it for flash with xz, and prints the checksum
 - `REFERENCE_MAP.md` -> repo-to-router mapping and external source URLs

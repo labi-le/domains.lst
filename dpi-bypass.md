@@ -360,7 +360,8 @@ What was tried this round and did not work:
 - **QUIC.** Forced HTTP/3 to `googlevideo` (`curl --http3-only`) times out on
   every cache, while `www.google.com` and `i.ytimg.com` complete a QUIC
   handshake, so the ISP drops QUIC to the video hosts specifically. Phones try
-  QUIC first and fall back; nothing zapret does changes that.
+  QUIC first and fall back; nothing zapret does changes that (the router now
+  rejects it fast instead, see the steering section).
 - **Routing YouTube through the VPN** was measured and works (6/6 ranges,
   2.7-5.0 MB/s, RTT 32 ms), but was rejected in favour of keeping the work at
   the zapret level, so `custom-set.txt` and the `vpn` rule set are unchanged.
@@ -511,16 +512,26 @@ in another block.
 
 Steering chooses the wire port only; nfqws2 still fabricates the ClientHello
 and stays required (with it stopped the same steered flows fail 0/8). The
-table is `table inet ytsteer` with four sets (`yt4` dns feed, `ytp0`/`ytp1`
-the two classes, `ytbad` unusable): `pre` (mangle-10) marks each new LAN flow
-to a classified edge with `numgen inc mod 16`, and `post` (srcnat-1) SNATs
-the matching class to its 4-port chunk, whose `bit2` is correct by
-construction. Addresses come from dnsmasq via
-`nftset=/googlevideo.com/4#inet#ytsteer#yt4`; the daemon polls `yt4`,
-classifies new edges and refreshes the table every 60 s. `/root/ytsteer.sh
-install` writes that line, installs and enables `/etc/init.d/ytsteer` and
-seeds the set (`status`, `refresh`, `remove`, `uninstall` are the rest). The
-script is `ytsteer.sh` here.
+table is `table inet ytsteer` with five sets (`yt4` and `ytui` dns feeds,
+`ytp0`/`ytp1` the two classes, `ytbad` unusable): `pre` (mangle-10) marks each
+new LAN flow to a classified edge with `numgen inc mod 16`, and `post`
+(srcnat-1) SNATs the matching class to its 4-port chunk, whose `bit2` is
+correct by construction. Addresses come from dnsmasq via
+`nftset=/googlevideo.com/4#inet#ytsteer#yt4` for the video hosts and
+`nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui`
+for the UI hosts; the daemon polls `yt4`, classifies new edges and refreshes
+the table every 60 s. `/root/ytsteer.sh install` writes both lines, installs
+and enables `/etc/init.d/ytsteer` and seeds the set (`status`, `refresh`,
+`remove`, `uninstall` are the rest). The script is `ytsteer.sh` here.
+
+QUIC to the video and UI hosts is dropped by the ISP and cannot be steered:
+with the reject lifted, QUIC passed 1/16, 1/8 and 1/8 ports across three
+64-port blocks, the last two being the exact chunks that carry TCP, and 0/12
+with nfqws2 stopped, while `www.cloudflare.com` QUIC answers 200. The `pre`
+chain therefore rejects UDP 443 to `@yt4` and `@ytui` with ICMP
+port-unreachable: the client fails in about 6 ms and moves to TCP instead of
+probing H3 for 4-8 s. Measured after enabling it: H3 to a steered
+`googlevideo` IP rejected in 6 ms, TCP video 6/6 at 0.12 s.
 
 Measured the same day: 40/40 steered ranges, 16/16 controls matching the rule
 both ways, 6/6 concurrent flows on distinct ports and blocks, 90.43 MiB in
@@ -532,7 +543,7 @@ Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
 next refresh; 16 blocks x 4 ports = 64 concurrent NAT ports per class, enough
 for playback but not hundreds of new flows. Rollback is `/root/ytsteer.sh
-remove` (stops the daemon, deletes the table, reverts the dnsmasq line). A Lua
+remove` (stops the daemon, deletes the table, reverts the dnsmasq lines). A Lua
 RST watchdog prototype kept off-repo was not deployed: nfqws2 cannot send the
 reset reliably.
 

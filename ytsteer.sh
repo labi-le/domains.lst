@@ -61,6 +61,7 @@ ensure_table() {
   nft add set inet "$TABLE" ytp0 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
   nft add set inet "$TABLE" ytp1 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
   nft add set inet "$TABLE" ytbad '{ type ipv4_addr; flags timeout; timeout 30m; }' 2>/dev/null || true
+  nft add set inet "$TABLE" ytui '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
   nft add chain inet "$TABLE" pre '{ type filter hook prerouting priority -160; policy accept; }' 2>/dev/null || true
   nft add chain inet "$TABLE" post '{ type nat hook postrouting priority 99; policy accept; }' 2>/dev/null || true
   restore_ipmap
@@ -185,6 +186,8 @@ apply_rules() {
     echo "flush chain inet $TABLE post"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 udp dport 443 counter reject"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytui udp dport 443 counter reject"
     _i=0
     while [ $# -ge 2 ]; do
       _b=$1; _g=$2; shift 2
@@ -425,17 +428,25 @@ refresh() {
 }
 
 dnsmasq_on() {
-  _l='nftset=/googlevideo.com/4#inet#ytsteer#yt4'
-  awk -v l="$_l" '$0==l{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null && return 0
+  _l1='nftset=/googlevideo.com/4#inet#ytsteer#yt4'
+  _l2='nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui'
+  _need=0
+  for _l in "$_l1" "$_l2"; do
+    awk -v l="$_l" '$0==l{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null || _need=1
+  done
+  [ "$_need" = 1 ] || return 0
   cp /etc/dnsmasq.conf "/etc/dnsmasq.conf.ytsteer.bak" 2>/dev/null || true
-  printf '%s\n' "$_l" >> /etc/dnsmasq.conf
+  for _l in "$_l1" "$_l2"; do
+    awk -v l="$_l" '$0==l{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null ||
+      printf '%s\n' "$_l" >> /etc/dnsmasq.conf
+  done
   /etc/init.d/dnsmasq restart
   log "dnsmasq nftset enabled"
 }
 
 dnsmasq_off() {
-  awk '/inet#ytsteer#yt4/{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null || return 0
-  awk '!/inet#ytsteer#yt4/' /etc/dnsmasq.conf > /tmp/dnsmasq.conf.yt.tmp &&
+  awk '/inet#ytsteer#yt(4|ui)/{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null || return 0
+  awk '!/inet#ytsteer#yt(4|ui)/' /etc/dnsmasq.conf > /tmp/dnsmasq.conf.yt.tmp &&
     cat /tmp/dnsmasq.conf.yt.tmp > /etc/dnsmasq.conf
   rm -f /tmp/dnsmasq.conf.yt.tmp
   /etc/init.d/dnsmasq restart
@@ -493,7 +504,7 @@ daemon() {
 cmd_status() {
   nft list table inet "$TABLE" 2>&1 || true
   echo "--- sets"
-  for s in yt4 ytp0 ytp1 ytbad; do
+  for s in yt4 ytui ytp0 ytp1 ytbad; do
     echo "$s: $(set_ips "$s" | wc -l)"
   done
   echo "--- state"

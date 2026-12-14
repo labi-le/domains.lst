@@ -11,7 +11,7 @@
 | `proxy-ctl.sh` | `/root/proxy-ctl.sh` | Admin helper: status, check, restart, refresh | static |
 | `ytsteer.sh` | `/root/ytsteer.sh` | googlevideo source-port steering: learn, refresh, daemon, install/remove | static |
 | `ytsteer.sh` | `/etc/init.d/ytsteer` | Procd service for the steering daemon, installed by `ytsteer.sh install` | static |
-| `ytsteer.sh` | `/etc/dnsmasq.conf` (one `nftset=` line) | Feeds `*.googlevideo.com` A answers to `table inet ytsteer` | static |
+| `ytsteer.sh` | `/etc/dnsmasq.conf` (two `nftset=` lines) | Feeds `*.googlevideo.com` and YouTube UI A answers to `table inet ytsteer` | static |
 | `external-dns` | `/etc/init.d/external-dns` | Updates external router DNS record in UCI/dnsmasq | static |
 | `youtube-ipv6-block` | `/etc/init.d/youtube-ipv6-block` | IPv6 blocking helper for YouTube | static |
 | `(not tracked)` | `/usr/bin/murmur` | The binary, built without `extra-protocols` | binary |
