@@ -504,11 +504,11 @@ disagree:
 `C` is not global: one of two complementary classes per destination IP,
 flipped per 64-port block, so a port guess matches half the time - the ~50%
 seen all along. An IP's class cannot be predicted from its address; it is
-probed by two 3 s TLS probes to a fixed fake name forced to that IP with
-`--resolve` and `--local-port`. A pass answers in 0.1-0.3 s, a drop is
-silence. Because the decision is per flow and per destination, every earlier
-"random" result was deterministic: `C` was unchanged and each retry landed
-in another block.
+probed by TLS probes to a fixed fake name forced to that IP with `--resolve`
+and `--local-port`. A pass answers in 0.085-0.135 s, a drop is silence (see
+"How the daemon works" below). Because the decision is per flow and per
+destination, every earlier "random" result was deterministic: `C` was
+unchanged and each retry landed in another block.
 
 Steering chooses the wire port only; nfqws2 still fabricates the ClientHello
 and stays required (with it stopped the same steered flows fail 0/8). The
@@ -539,15 +539,68 @@ both ways, 6/6 concurrent flows on distinct ports and blocks, 90.43 MiB in
 daemon probes both reference IPs; if every block fails it deletes the table
 and traffic fails open to plain masquerade, never steering on a guess.
 
-Tuned 2026-12-14: probe timeout 3 -> 2 s, classification stops at the first
-passing bit instead of probing both, discover classifies up to 8 new edges in
-parallel every 2 s, refresh runs in a background subshell, and a failed
-classification moves an IP to `ytbad` only on the second strike within 10 min
-(a 1 s timeout had marked three blocks down on a transient, hence 2 s).
-Measured on fresh `yt4` entries: a valid edge reaches `ytp0`/`ytp1` in 3-5 s
-(was 8-9 s), an invalid one reaches `ytbad` in ~12 s (was 11-12 s); refresh
-still takes about 5 s but no longer blocks discovery. Steady state unchanged:
-6/6 ranges at 0.25 s, page 200, RSS 1.3 MB, daemon CPU about 0.8%.
+Tuned 2026-12-14: probe timeout 2 s, a race between the two bit probes with
+early exit, up to 8 new edges classified in parallel per 2 s tick (0.3 s
+while a backlog lasts), refresh in a background subshell, and `ytbad` only on
+the second failure within 10 min (a 1 s timeout had marked three blocks down
+on a transient, hence 2 s). Mechanics and measurements are in "How the daemon
+works" below.
+
+### How the daemon works
+
+**Probe.** One TLS handshake to a chosen IP from a chosen source port:
+
+    curl -sk -o /dev/null --max-time 2 \
+      --resolve "steer.googlevideo.com:443:$ip" --local-port "$port" \
+      -w '%{http_code} %{time_total}' "https://steer.googlevideo.com/"
+
+The SNI is fixed (`steer.googlevideo.com`). The outcome is read from the code
+and time: `404` in 0.085-0.135 s is a pass; `000` at the timeout is silence,
+a drop; `000` under 0.05 s is a local bind collision (port busy or in
+TIME_WAIT) and is retried on another port; a fast `000` between 0.05 s and
+0.8 x timeout is a reset from the DPI and counts as a pass. A SYN-only probe
+does not work: on some edges the bad bit lets the SYN through (connect in
+0.039 s) and only the ClientHello stalls, on others the SYN itself is
+dropped.
+
+**Slots.** A 64-port block holds 32 ports per bit: `b + bit*4 + 8*(j/4) +
+j%4`, `j = (slot + n) % 32`, `n = 0..7`. A collision (`r`) advances to the
+next slot; eight collisions in a row return `u` (unknown, retried next tick).
+
+**New edge.** `pick_pair` takes one usable block from `STATE`, index
+`last_octet % ok_blocks`. Probes for bit 0 and bit 1 run in parallel and
+exchange results through `/tmp/ytcls.<pid>.<ip>.{0,1}`; the parent polls
+every 50 ms, the first pass wins and the other probe is abandoned. Class =
+winning bit xor `g`; no pass on either bit is `bad`, and a second `bad`
+within 10 min moves the IP to `ytbad` for 30 min (`/root/ytsteer.bad` keeps
+the strikes).
+
+**Bootstrapping `g`.** When no classes exist one reference IP is probed
+across all 16 blocks on both bits; a consistent block is stored as `ok` with
+its `g`, and fewer than 4 `ok` blocks reject the attempt.
+
+**Refresh.** Every 60 s (30 ticks of 2 s), in a background subshell, two
+reference IPs (one per class, from `/root/ytsteer.ipmap`) probe each block:
+
+- ref0 passes bit `g` and ref1 passes bit `1-g`: `same`;
+- one passes only the opposite bit: that IP changed class (`reclass`, moved
+  to the other ytp set);
+- both flip: the block's `g` flips and the rules are rebuilt;
+- neither answers: the block is marked `down` and excluded from `numgen inc
+  mod N` and the SNAT rules; if all blocks are down or none usable remain
+  the table is deleted (fail-open) until a later cycle re-learns it;
+- a WAN address change re-applies the rules with the new address;
+- a table deleted from outside is recreated on the next tick.
+
+**Files.** `/root/ytsteer.state` (block -> `g`, ok/down), `/root/ytsteer.ipmap`
+(IP -> class, kept 2 h), `/root/ytsteer.bad` (strikes, 10 min),
+`/tmp/ytcls.*` (classification race). The loop wakes every 2 s, or 0.3 s
+while `yt4` holds more than `MAXIP` (8) unclassified addresses.
+
+**Timings (2026-12-14).** A fresh valid edge reaches `ytp0`/`ytp1` in
+3.3-4.3 s (was 8-9 s), an invalid one `ytbad` in ~7-8 s (was 11-12 s);
+refresh is ~5 s and does not block discovery. Steady state: 6/6 ranges at
+0.25 s, page 200, RSS 1.3 MB, daemon CPU ~0.55%.
 
 Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the

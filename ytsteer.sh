@@ -270,17 +270,37 @@ classify_ip() {
   set -- $_pair
   _b=$1; _g=$2
   _slot=$(( (${_ip##*.} * 7 + $(date +%s)) % 32 ))
-  _p0=$(bit_pass "$_ip" "$_b" 0 "$_slot")
-  case "$_p0" in
-    u) echo u; return 0 ;;
-    1) echo "$_g"; return 0 ;;
-  esac
-  _p1=$(bit_pass "$_ip" "$_b" 1 "$_slot")
-  case "$_p1" in
-    u) echo u; return 0 ;;
-    1) echo "$(( 1 ^ _g ))"; return 0 ;;
-    *) echo bad; return 0 ;;
-  esac
+  _d=/tmp/ytcls.$$.$_ip
+  rm -f "$_d.0" "$_d.1"
+  ( _r=$(bit_pass "$_ip" "$_b" 0 "$_slot"); printf '%s\n' "${_r:-u}" > "$_d.0" ) &
+  _p0=$!
+  ( _r=$(bit_pass "$_ip" "$_b" 1 "$_slot"); printf '%s\n' "${_r:-u}" > "$_d.1" ) &
+  _p1=$!
+  _got=; _i=0
+  while [ "$_i" -lt 80 ]; do
+    for _k in 0 1; do
+      if [ -s "$_d.$_k" ] && [ "$(cat "$_d.$_k" 2>/dev/null)" = 1 ]; then
+        _got=$_k; break
+      fi
+    done
+    [ -n "$_got" ] && break
+    [ -s "$_d.0" ] && [ -s "$_d.1" ] && break
+    sleep 0.05
+    _i=$((_i + 1))
+  done
+  if [ -n "$_got" ]; then
+    echo "$(( _got ^ _g ))"
+    ( sleep 3; rm -f "$_d.0" "$_d.1" ) &
+    return 0
+  fi
+  wait "$_p0" "$_p1" 2>/dev/null
+  _r0=$(cat "$_d.0" 2>/dev/null)
+  _r1=$(cat "$_d.1" 2>/dev/null)
+  rm -f "$_d.0" "$_d.1"
+  if [ "$_r0" = u ] || [ "$_r1" = u ] || [ -z "$_r0" ] || [ -z "$_r1" ]; then
+    echo u; return 0
+  fi
+  echo bad
 }
 
 bad_strike() {
@@ -319,7 +339,11 @@ discover() {
     fi
     _todo="$_todo $_ip"
   done
-  [ -n "$_todo" ] || return 0
+  [ -n "$_todo" ] || { PENDING=0; return 0; }
+  _total=0
+  for _x in $_todo; do _total=$((_total + 1)); done
+  PENDING=0
+  [ "$_total" -gt "$MAXIP" ] && PENDING=1
   _d=/tmp/ytsteer.disc.$$
   rm -rf "$_d"
   mkdir -p "$_d" 2>/dev/null || return 0
@@ -431,7 +455,10 @@ refresh() {
         if [ "$_u0" = 1 ] || [ "$_u1" = 1 ]; then
           log "block=$_b probe unavailable"
         else
-          [ "$(state_status "$_b")" = ok ] && log "block=$_b down"
+          if [ "$(state_status "$_b")" = ok ]; then
+            log "block=$_b down"
+            _changed=1
+          fi
           state_set "$_b" "$_g" down; _down=$((_down + 1))
         fi
         ;;
@@ -540,7 +567,11 @@ daemon() {
     if [ "$_n" -lt 1 ] && [ "$(state_blocks)" -eq 0 ]; then
       learn_candidates
     fi
-    sleep "$LOOP_SECS"
+    if [ "${PENDING:-0}" = 1 ]; then
+      sleep 0.3
+    else
+      sleep "$LOOP_SECS"
+    fi
     _tick=$((_tick + 1))
     _wan=$(wanip)
     if [ -z "$_wan" ]; then
