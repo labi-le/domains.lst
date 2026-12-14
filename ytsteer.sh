@@ -11,9 +11,10 @@ LANIF=${LANIF:-br-lan}
 WANIF=${WANIF:-wan}
 SNI=${SNI:-steer.googlevideo.com}
 BLOCKS=${BLOCKS:-"51200 51264 51328 51392 51456 51520 51584 51648 51712 51776 51840 51904 51968 52032 52096 52160"}
-LOOP_SECS=5
-REFRESH_TICKS=12
-MAXIP=4
+LOOP_SECS=2
+REFRESH_TICKS=30
+MAXIP=8
+PROBE_TIMEOUT=${PROBE_TIMEOUT:-2}
 
 log() {
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
@@ -29,7 +30,7 @@ wanip() {
 }
 
 probe() {
-  curl -sk -o /dev/null --max-time 3 --resolve "$SNI:443:$1" --local-port "$2" \
+  curl -sk -o /dev/null --max-time "$PROBE_TIMEOUT" --resolve "$SNI:443:$1" --local-port "$2" \
     -w '%{http_code} %{time_total}' "https://$SNI/" 2>/dev/null || true
 }
 
@@ -42,10 +43,10 @@ bit_pass() {
     _c=${_r% *}; _t=${_r#* }
     [ -n "$_c" ] || _c=000
     [ -n "$_t" ] || _t=0
-    _v=$(awk -v c="$_c" -v t="$_t" 'BEGIN{
+    _v=$(awk -v c="$_c" -v t="$_t" -v to="$PROBE_TIMEOUT" 'BEGIN{
       if (t+0 < 0.05) { print "r"; exit }
       if (c != "000") { print "1"; exit }
-      if (t+0 >= 1.0) { print "0"; exit }
+      if (t+0 >= to * 0.8) { print "0"; exit }
       print "1" }')
     case "$_v" in
       r) _n=$((_n+1)) ;;
@@ -270,12 +271,30 @@ classify_ip() {
   _b=$1; _g=$2
   _slot=$(( (${_ip##*.} * 7 + $(date +%s)) % 32 ))
   _p0=$(bit_pass "$_ip" "$_b" 0 "$_slot")
+  case "$_p0" in
+    u) echo u; return 0 ;;
+    1) echo "$_g"; return 0 ;;
+  esac
   _p1=$(bit_pass "$_ip" "$_b" 1 "$_slot")
-  if [ "$_p0" = u ] || [ "$_p1" = u ]; then echo u; return 0; fi
-  if [ "$_p0" = 1 ] && [ "$_p1" = 0 ]; then _c=0
-  elif [ "$_p0" = 0 ] && [ "$_p1" = 1 ]; then _c=1
-  else echo bad; return 0; fi
-  echo "$(( _c ^ _g ))"
+  case "$_p1" in
+    u) echo u; return 0 ;;
+    1) echo "$(( 1 ^ _g ))"; return 0 ;;
+    *) echo bad; return 0 ;;
+  esac
+}
+
+bad_strike() {
+  _ip=$1; _f=/root/ytsteer.bad
+  _c=$(awk -v ip="$_ip" -v now="$(date +%s)" '$1==ip && (now-$2)<600 {print 1; exit}' "$_f" 2>/dev/null)
+  if [ -n "$_c" ]; then
+    awk -v ip="$_ip" '$1!=ip' "$_f" > "$_f.t" 2>/dev/null &&
+      cat "$_f.t" > "$_f" && rm -f "$_f.t"
+    return 0
+  fi
+  printf '%s %s\n' "$_ip" "$(date +%s)" >> "$_f"
+  awk -v now="$(date +%s)" '$2+0 > now-600' "$_f" > "$_f.t" 2>/dev/null &&
+    cat "$_f.t" > "$_f" && rm -f "$_f.t"
+  return 1
 }
 
 discover() {
@@ -284,9 +303,8 @@ discover() {
   _seen=$(set_ips yt4)
   [ -n "$_seen" ] || return 0
   _k0=$(set_ips ytp0); _k1=$(set_ips ytp1); _kb=$(set_ips ytbad)
-  _n=0
+  _todo=
   for _ip in $_seen; do
-    [ "$_n" -ge "$MAXIP" ] && break
     _skip=0
     for _x in $_k0 $_k1 $_kb; do
       [ "$_x" = "$_ip" ] && { _skip=1; break; }
@@ -299,14 +317,37 @@ discover() {
       log "restore ip=$_ip class=$_c"
       continue
     fi
-    _c=$(classify_ip "$_ip")
+    _todo="$_todo $_ip"
+  done
+  [ -n "$_todo" ] || return 0
+  _d=/tmp/ytsteer.disc.$$
+  rm -rf "$_d"
+  mkdir -p "$_d" 2>/dev/null || return 0
+  _pids=; _i=0
+  for _ip in $_todo; do
+    [ "$_i" -ge "$MAXIP" ] && break
+    _i=$((_i + 1))
+    ( _c=$(classify_ip "$_ip"); printf '%s %s\n' "$_ip" "${_c:-bad}" > "$_d/$_i" ) &
+    _pids="$_pids $!"
+  done
+  for _p in $_pids; do wait "$_p" 2>/dev/null; done
+  for _f in "$_d"/*; do
+    [ -f "$_f" ] || continue
+    _ip=; _c=
+    read -r _ip _c < "$_f"
     case "$_c" in
       u) log "classify ip=$_ip unavailable" ;;
-      ""|bad) add_ip ytbad "$_ip"; ipmap_drop "$_ip"; log "classify ip=$_ip failed" ;;
+      ""|bad)
+        if bad_strike "$_ip"; then
+          add_ip ytbad "$_ip"; ipmap_drop "$_ip"; log "classify ip=$_ip failed"
+        else
+          log "classify ip=$_ip failed (retry)"
+        fi
+        ;;
       *) add_ip "ytp$_c" "$_ip"; ipmap_put "$_ip" "$_c"; log "classify ip=$_ip class=$_c" ;;
     esac
-    _n=$((_n + 1))
   done
+  rm -rf "$_d"
 }
 
 refresh() {
@@ -427,6 +468,19 @@ refresh() {
   log "refresh ok=$_n down=$_down changed=$_changed"
 }
 
+bg_refresh() {
+  _rp=/tmp/ytsteer.refresh.pid
+  if [ -f "$_rp" ]; then
+    _op=$(cat "$_rp" 2>/dev/null)
+    if [ -n "$_op" ] && kill -0 "$_op" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$_rp"
+  fi
+  ( refresh "${1:-0}"; ipmap_prune; rm -f "$_rp" ) &
+  echo $! > "$_rp"
+}
+
 dnsmasq_on() {
   _l1='nftset=/googlevideo.com/4#inet#ytsteer#yt4'
   _l2='nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui'
@@ -494,8 +548,7 @@ daemon() {
       continue
     fi
     if [ $((_tick % REFRESH_TICKS)) -eq 0 ]; then
-      refresh $(( (_tick / REFRESH_TICKS) % 4 ))
-      ipmap_prune
+      bg_refresh $(( (_tick / REFRESH_TICKS) % 4 ))
     fi
     discover "$_tick"
   done

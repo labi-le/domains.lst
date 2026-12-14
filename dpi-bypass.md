@@ -539,6 +539,16 @@ both ways, 6/6 concurrent flows on distinct ports and blocks, 90.43 MiB in
 daemon probes both reference IPs; if every block fails it deletes the table
 and traffic fails open to plain masquerade, never steering on a guess.
 
+Tuned 2026-12-14: probe timeout 3 -> 2 s, classification stops at the first
+passing bit instead of probing both, discover classifies up to 8 new edges in
+parallel every 2 s, refresh runs in a background subshell, and a failed
+classification moves an IP to `ytbad` only on the second strike within 10 min
+(a 1 s timeout had marked three blocks down on a transient, hence 2 s).
+Measured on fresh `yt4` entries: a valid edge reaches `ytp0`/`ytp1` in 3-5 s
+(was 8-9 s), an invalid one reaches `ytbad` in ~12 s (was 11-12 s); refresh
+still takes about 5 s but no longer blocks discovery. Steady state unchanged:
+6/6 ranges at 0.25 s, page 200, RSS 1.3 MB, daemon CPU about 0.8%.
+
 Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
 next refresh; 16 blocks x 4 ports = 64 concurrent NAT ports per class, enough
