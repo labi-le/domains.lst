@@ -15,6 +15,8 @@ LOOP_SECS=2
 REFRESH_TICKS=30
 MAXIP=8
 PROBE_TIMEOUT=${PROBE_TIMEOUT:-2}
+CLASSIFY_TIMEOUT=${CLASSIFY_TIMEOUT:-1}
+PENDFLAG=/tmp/ytsteer.pending
 
 log() {
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
@@ -30,24 +32,31 @@ wanip() {
 }
 
 probe() {
-  curl -sk -o /dev/null --max-time "$PROBE_TIMEOUT" --resolve "$SNI:443:$1" --local-port "$2" \
-    -w '%{http_code} %{time_total}' "https://$SNI/" 2>/dev/null || true
+  _o=$(curl -sk -o /dev/null --max-time "${3:-$PROBE_TIMEOUT}" --resolve "$SNI:443:$1" --local-port "$2" \
+    -w '%{http_code} %{time_total}' "https://$SNI/" 2>/dev/null)
+  printf '%s %s\n' "${_o:-000 0}" "$?"
+}
+
+score_probe() {
+  case "$1:$2" in
+    *:45) echo r ;;
+    000:28) echo 0 ;;
+    000:35|000:52|000:56) echo 1 ;;
+    000:*) echo u ;;
+    *) echo 1 ;;
+  esac
 }
 
 bit_pass() {
-  _ip=$1; _b=$2; _bit=$3; _slot=$4; _n=0
+  _ip=$1; _b=$2; _bit=$3; _slot=$4; _to=${5:-$PROBE_TIMEOUT}; _n=0
   while [ "$_n" -lt 8 ]; do
     _j=$(( (_slot + _n) % 32 ))
     _p=$(( _b + _bit * 4 + 8 * (_j / 4) + (_j % 4) ))
-    _r=$(probe "$_ip" "$_p")
-    _c=${_r% *}; _t=${_r#* }
+    _r=$(probe "$_ip" "$_p" "$_to")
+    set -- $_r
+    _c=${1:-000}; _rc=${3:-}
     [ -n "$_c" ] || _c=000
-    [ -n "$_t" ] || _t=0
-    _v=$(awk -v c="$_c" -v t="$_t" -v to="$PROBE_TIMEOUT" 'BEGIN{
-      if (t+0 < 0.05) { print "r"; exit }
-      if (c != "000") { print "1"; exit }
-      if (t+0 >= to * 0.8) { print "0"; exit }
-      print "1" }')
+    _v=$(score_probe "$_c" "$_rc")
     case "$_v" in
       r) _n=$((_n+1)) ;;
       *) echo "$_v"; return ;;
@@ -116,8 +125,13 @@ ipmap_class() {
     $1==ip && (now-$3) < 7200 { c=$2 } END{ if (c!="") print c }' "$IPMAP" 2>/dev/null
 }
 
-ipmap_put() {
+ipmap_append() {
   printf '%s %s %s\n' "$1" "$2" "$(date +%s)" >> "$IPMAP"
+}
+
+ipmap_put() {
+  ipmap_drop "$1"
+  ipmap_append "$1" "$2"
 }
 
 ipmap_drop() {
@@ -169,7 +183,16 @@ restore_ipmap() {
 
 ipmap_prune() {
   [ -f "$IPMAP" ] || return 0
-  awk -v now="$(date +%s)" '(now-$3) < 7200' "$IPMAP" > "$IPMAP.t" 2>/dev/null &&
+  _need=$(awk -v now="$(date +%s)" '
+    (now-$3) >= 7200 { n++ }
+    { c[$1]++; if (c[$1] > 1) n++ }
+    END { print n+0 }' "$IPMAP" 2>/dev/null)
+  [ "${_need:-0}" = 0 ] && return 0
+  awk -v now="$(date +%s)" '
+    (now-$3) < 7200 {
+      if (!($1 in TS) || $3 > TS[$1]) { TS[$1]=$3; CL[$1]=$2 }
+    }
+    END { for (k in TS) print k, CL[k], TS[k] }' "$IPMAP" > "$IPMAP.t" 2>/dev/null &&
     cat "$IPMAP.t" > "$IPMAP" && rm -f "$IPMAP.t"
 }
 
@@ -272,9 +295,9 @@ classify_ip() {
   _slot=$(( (${_ip##*.} * 7 + $(date +%s)) % 32 ))
   _d=/tmp/ytcls.$$.$_ip
   rm -f "$_d.0" "$_d.1"
-  ( _r=$(bit_pass "$_ip" "$_b" 0 "$_slot"); printf '%s\n' "${_r:-u}" > "$_d.0" ) &
+  ( _r=$(bit_pass "$_ip" "$_b" 0 "$_slot" "$CLASSIFY_TIMEOUT"); printf '%s\n' "${_r:-u}" > "$_d.0" ) &
   _p0=$!
-  ( _r=$(bit_pass "$_ip" "$_b" 1 "$_slot"); printf '%s\n' "${_r:-u}" > "$_d.1" ) &
+  ( _r=$(bit_pass "$_ip" "$_b" 1 "$_slot" "$CLASSIFY_TIMEOUT"); printf '%s\n' "${_r:-u}" > "$_d.1" ) &
   _p1=$!
   _got=; _i=0
   while [ "$_i" -lt 80 ]; do
@@ -289,8 +312,9 @@ classify_ip() {
     _i=$((_i + 1))
   done
   if [ -n "$_got" ]; then
+    kill "$_p0" "$_p1" 2>/dev/null
+    rm -f "$_d.0" "$_d.1"
     echo "$(( _got ^ _g ))"
-    ( sleep 3; rm -f "$_d.0" "$_d.1" ) &
     return 0
   fi
   wait "$_p0" "$_p1" 2>/dev/null
@@ -317,7 +341,30 @@ bad_strike() {
   return 1
 }
 
+lock_acquire() {
+  _lk=/tmp/ytsteer.$1.lock
+  if mkdir "$_lk" 2>/dev/null; then return 0; fi
+  _mtime=$(date -r "$_lk" +%s 2>/dev/null)
+  case "$_mtime" in ''|*[!0-9]*) return 1 ;; esac
+  _age=$(( $(date +%s) - _mtime ))
+  if [ "$_age" -gt "${2:-30}" ]; then
+    rm -rf "$_lk"
+    mkdir "$_lk" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+lock_release() {
+  rm -rf "/tmp/ytsteer.$1.lock"
+}
+
 discover() {
+  lock_acquire disc 30 || { : > "$PENDFLAG"; return 0; }
+  _discover "$1"
+  lock_release disc
+}
+
+_discover() {
   _slot=$1
   [ "$(usable_count)" -ge 1 ] || return 0
   _seen=$(set_ips yt4)
@@ -333,7 +380,6 @@ discover() {
     _c=$(ipmap_class "$_ip")
     if [ -n "$_c" ]; then
       add_ip "ytp$_c" "$_ip"
-      ipmap_put "$_ip" "$_c"
       log "restore ip=$_ip class=$_c"
       continue
     fi
@@ -343,7 +389,7 @@ discover() {
   _total=0
   for _x in $_todo; do _total=$((_total + 1)); done
   PENDING=0
-  [ "$_total" -gt "$MAXIP" ] && PENDING=1
+  [ "$_total" -gt "$MAXIP" ] && { PENDING=1; : > "$PENDFLAG"; }
   _d=/tmp/ytsteer.disc.$$
   rm -rf "$_d"
   mkdir -p "$_d" 2>/dev/null || return 0
@@ -351,24 +397,27 @@ discover() {
   for _ip in $_todo; do
     [ "$_i" -ge "$MAXIP" ] && break
     _i=$((_i + 1))
-    ( _c=$(classify_ip "$_ip"); printf '%s %s\n' "$_ip" "${_c:-bad}" > "$_d/$_i" ) &
+    ( _t0=$(cut -d" " -f1 /proc/uptime); _c=$(classify_ip "$_ip"); _t1=$(cut -d" " -f1 /proc/uptime)
+      _c=${_c:-bad}
+      _t=$(awk -v s="$_t0" -v e="$_t1" 'BEGIN{printf "%.2f", e-s}')
+      printf '%s %s %s\n' "$_ip" "$_c" "$_t" > "$_d/$_i" ) &
     _pids="$_pids $!"
   done
   for _p in $_pids; do wait "$_p" 2>/dev/null; done
   for _f in "$_d"/*; do
     [ -f "$_f" ] || continue
-    _ip=; _c=
-    read -r _ip _c < "$_f"
+    _ip=; _c=; _t=
+    read -r _ip _c _t < "$_f"
     case "$_c" in
-      u) log "classify ip=$_ip unavailable" ;;
+      u) PENDING=1; : > "$PENDFLAG"; log "classify ip=$_ip unavailable t=$_t" ;;
       ""|bad)
         if bad_strike "$_ip"; then
-          add_ip ytbad "$_ip"; ipmap_drop "$_ip"; log "classify ip=$_ip failed"
+          add_ip ytbad "$_ip"; ipmap_drop "$_ip"; log "classify ip=$_ip failed t=$_t"
         else
-          log "classify ip=$_ip failed (retry)"
+          PENDING=1; : > "$PENDFLAG"; log "classify ip=$_ip failed (retry) t=$_t"
         fi
         ;;
-      *) add_ip "ytp$_c" "$_ip"; ipmap_put "$_ip" "$_c"; log "classify ip=$_ip class=$_c" ;;
+      *) add_ip "ytp$_c" "$_ip"; ipmap_append "$_ip" "$_c"; log "classify ip=$_ip class=$_c t=$_t" ;;
     esac
   done
   rm -rf "$_d"
@@ -540,9 +589,40 @@ seed() {
   nslookup "$_h" 127.0.0.1 >/dev/null 2>&1 || true
 }
 
+watch_events() {
+  _fifo=/tmp/ytsteer.fifo
+  rm -f "$_fifo"
+  mkfifo "$_fifo" 2>/dev/null || return 0
+  while :; do
+    nft monitor 2>/dev/null > "$_fifo" &
+    _mp=$!
+    printf '%s\n' "$_mp" > /tmp/ytsteer.mon.pid
+    while IFS= read -r _l; do
+      case "$_l" in
+        "add element inet $TABLE yt4 "*) sleep 0.2; discover 0 ;;
+      esac
+    done < "$_fifo"
+    kill "$_mp" 2>/dev/null
+    sleep 2
+  done
+}
+
 daemon() {
   ensure_table
   log "daemon start"
+  _cleanup() {
+    kill "$_watch" 2>/dev/null
+    _mp=$(cat /tmp/ytsteer.mon.pid 2>/dev/null)
+    [ -n "$_mp" ] && kill "$_mp" 2>/dev/null
+    _rp=$(cat /tmp/ytsteer.refresh.pid 2>/dev/null)
+    [ -n "$_rp" ] && kill "$_rp" 2>/dev/null
+    lock_release disc
+    rm -f /tmp/ytsteer.fifo /tmp/ytsteer.mon.pid "$PENDFLAG"
+    exit 0
+  }
+  trap _cleanup TERM INT EXIT
+  watch_events &
+  _watch=$!
   _wan=$(wanip)
   if [ -n "$_wan" ] && [ "$(usable_count)" -ge 1 ]; then
     restore_ipmap
@@ -567,17 +647,20 @@ daemon() {
     if [ "$_n" -lt 1 ] && [ "$(state_blocks)" -eq 0 ]; then
       learn_candidates
     fi
-    if [ "${PENDING:-0}" = 1 ]; then
+    if [ -f "$PENDFLAG" ]; then
+      rm -f "$PENDFLAG"
+      sleep 0.3
+    elif [ "${PENDING:-0}" = 1 ]; then
       sleep 0.3
     else
       sleep "$LOOP_SECS"
     fi
-    _tick=$((_tick + 1))
     _wan=$(wanip)
     if [ -z "$_wan" ]; then
       table_delete
       continue
     fi
+    _tick=$((_tick + 1))
     if [ $((_tick % REFRESH_TICKS)) -eq 0 ]; then
       bg_refresh $(( (_tick / REFRESH_TICKS) % 4 ))
     fi

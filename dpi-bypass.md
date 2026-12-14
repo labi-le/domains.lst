@@ -554,26 +554,46 @@ works" below.
       --resolve "steer.googlevideo.com:443:$ip" --local-port "$port" \
       -w '%{http_code} %{time_total}' "https://steer.googlevideo.com/"
 
-The SNI is fixed (`steer.googlevideo.com`). The outcome is read from the code
-and time: `404` in 0.085-0.135 s is a pass; `000` at the timeout is silence,
-a drop; `000` under 0.05 s is a local bind collision (port busy or in
-TIME_WAIT) and is retried on another port; a fast `000` between 0.05 s and
-0.8 x timeout is a reset from the DPI and counts as a pass. A SYN-only probe
-does not work: on some edges the bad bit lets the SYN through (connect in
-0.039 s) and only the ClientHello stalls, on others the SYN itself is
-dropped.
+The SNI is fixed (`steer.googlevideo.com`). `score_probe` reads the HTTP code
+and curl exit status: an HTTP response is a pass; `000` with exit 28 is a
+timeout and a drop; `000` with exit 35, 52 or 56 is a connection reset and
+counts as a pass; exit 45 (`--local-port` busy or in TIME_WAIT) is a local
+bind collision and moves to another port; every other exit status returns
+`u` and never assigns a class. A SYN-only probe does not work: on some edges
+the bad bit lets the SYN through (connect in 0.039 s) and only the ClientHello
+stalls, on others the SYN itself is dropped.
 
 **Slots.** A 64-port block holds 32 ports per bit: `b + bit*4 + 8*(j/4) +
-j%4`, `j = (slot + n) % 32`, `n = 0..7`. A collision (`r`) advances to the
-next slot; eight collisions in a row return `u` (unknown, retried next tick).
+j%4`, `j = (slot + n) % 32`, `n = 0..7`. A collision (`rc` 45) advances to
+the next slot; eight collisions in a row return `u` (unknown, retried on the
+next pass). `probe` prints the curl exit status as a third field, so a bind
+failure is never confused with a reset or a silent drop.
 
-**New edge.** `pick_pair` takes one usable block from `STATE`, index
+`--max-time` must be an integer: curl 8.22 on OpenWrt truncates `0.6` to `0`
+and returns `000` after 0.2 ms, which the classifier reads as a bind collision.
+Classification therefore uses `CLASSIFY_TIMEOUT=1`; the pass path answers in
+0.06-0.2 s, so the timeout only bounds the failing bit.
+
+**New edge.** `pick_pair` takes one usable block from `STATE`, index:
 `last_octet % ok_blocks`. Probes for bit 0 and bit 1 run in parallel and
 exchange results through `/tmp/ytcls.<pid>.<ip>.{0,1}`; the parent polls
-every 50 ms, the first pass wins and the other probe is abandoned. Class =
+every 50 ms, the first pass wins, the losing probe is killed. Class =
 winning bit xor `g`; no pass on either bit is `bad`, and a second `bad`
 within 10 min moves the IP to `ytbad` for 30 min (`/root/ytsteer.bad` keeps
-the strikes).
+the strikes). The losing probe must not be cleaned up from a background job:
+a `( sleep 3; rm ... ) &` inside `classify_ip` inherits the command
+substitution's stdout and holds the caller for the whole sleep, which cost
+3 s per classification before it was removed.
+
+**Events.** `nft monitor` streams into a FIFO; an `add element inet ytsteer
+yt4` line wakes a discovery pass immediately instead of waiting for the 2 s
+tick. The read end stays open for the whole `while` loop, including the
+discovery body, so `nft monitor` never writes without a reader. A `mkdir`
+lock keeps the event watcher and the timer from classifying the same batch
+twice; staleness is measured with `date -r`, because the router has no `stat`
+applet. A pass skipped on a held lock sets `/tmp/ytsteer.pending`, and the
+daemon loop reads that file instead of `PENDING`, which the watcher subshell
+cannot propagate. The 2 s tick is the fallback for anything the file missed.
 
 **Bootstrapping `g`.** When no classes exist one reference IP is probed
 across all 16 blocks on both bits; a consistent block is stored as `ok` with
@@ -594,13 +614,18 @@ reference IPs (one per class, from `/root/ytsteer.ipmap`) probe each block:
 
 **Files.** `/root/ytsteer.state` (block -> `g`, ok/down), `/root/ytsteer.ipmap`
 (IP -> class, kept 2 h), `/root/ytsteer.bad` (strikes, 10 min),
-`/tmp/ytcls.*` (classification race). The loop wakes every 2 s, or 0.3 s
-while `yt4` holds more than `MAXIP` (8) unclassified addresses.
+`/tmp/ytcls.*` (classification race), `/tmp/ytsteer.fifo` and
+`/tmp/ytsteer.mon.pid` (event watcher), `/tmp/ytsteer.refresh.pid` (background
+refresh), `/tmp/ytsteer.pending` (pending discovery). New classes append to
+`ipmap`; restores do not rewrite it, and `ipmap_prune` rewrites the file only
+when an expired or duplicate row is present. The loop wakes every 2 s, or
+0.3 s while `yt4` holds more than `MAXIP` (8) unclassified addresses.
 
 **Timings (2026-12-14).** A fresh valid edge reaches `ytp0`/`ytp1` in
-3.3-4.3 s (was 8-9 s), an invalid one `ytbad` in ~7-8 s (was 11-12 s);
-refresh is ~5 s and does not block discovery. Steady state: 6/6 ranges at
-0.25 s, page 200, RSS 1.3 MB, daemon CPU ~0.55%.
+0.5-0.8 s from the `yt4` insert (was 3.3-4.3 s with the 2 s tick), of which
+0.12-0.5 s is classification; an invalid one is `bad` in ~1.1 s and lands in
+`ytbad` on the second attempt. Refresh is ~5 s and does not block discovery.
+Steady state: 6/6 ranges at 0.25 s, page 200, RSS 1.3 MB, daemon CPU ~0.55%.
 
 Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
