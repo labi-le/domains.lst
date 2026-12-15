@@ -606,6 +606,10 @@ twice; staleness is measured with `date -r`, because the router has no `stat`
 applet. A pass skipped on a held lock sets `/tmp/ytsteer.pending`, and the
 daemon loop reads that file instead of `PENDING`, which the watcher subshell
 cannot propagate. The 2 s tick is the fallback for anything the file missed.
+Each tick reads the whole table once with `nft list table inet ytsteer`,
+parses all five sets in one `awk` call, and passes that snapshot to discovery
+instead of the table existence check plus four `nft list set` queries.
+Measured on the router: 36 ms per tick before, 22 ms after.
 
 **Bootstrapping `g`.** When no classes exist one reference IP is probed
 across all 16 blocks on both bits; a consistent block is stored as `ok` with

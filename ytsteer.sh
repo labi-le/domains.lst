@@ -17,6 +17,10 @@ MAXIP=8
 PROBE_TIMEOUT=${PROBE_TIMEOUT:-2}
 CLASSIFY_TIMEOUT=${CLASSIFY_TIMEOUT:-1}
 PENDFLAG=/tmp/ytsteer.pending
+SNAP_yt4=
+SNAP_ytp0=
+SNAP_ytp1=
+SNAP_ytbad=
 
 log() {
   printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
@@ -86,6 +90,30 @@ set_ips() {
     { while (match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
         print substr($0, RSTART, RLENGTH)
         $0 = substr($0, RSTART + RLENGTH) } }'
+}
+
+snapshot_load() {
+  _snap_out=$(nft list table inet "$TABLE" 2>/dev/null) || return 1
+  eval "$(printf '%s\n' "$_snap_out" | awk '
+    /^\tset [A-Za-z0-9_]+ \{/ { s=$2; inel=0; next }
+    /^\t\}/ { s=""; inel=0; next }
+    s != "" && /elements = \{/ { inel=1 }
+    inel {
+      line=$0
+      while (match(line, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        ips[s] = ips[s] " " substr(line, RSTART, RLENGTH)
+        line = substr(line, RSTART + RLENGTH)
+      }
+      if ($0 ~ /}/) { inel=0; s="" }
+    }
+    END {
+      n = split("yt4 ytp0 ytp1 ytbad ytui", names, " ")
+      for (i = 1; i <= n; i++) {
+        v = ips[names[i]]
+        sub(/^ /, "", v)
+        printf "SNAP_%s=\"%s\"\n", names[i], v
+      }
+    }')"
 }
 
 add_ip() {
@@ -369,9 +397,14 @@ discover() {
 _discover() {
   _slot=$1
   [ "$(usable_count)" -ge 1 ] || return 0
-  _seen=$(set_ips yt4)
+  if [ "${SNAP_FRESH:-0}" = 1 ]; then
+    SNAP_FRESH=0
+  else
+    snapshot_load || return 0
+  fi
+  _seen=$SNAP_yt4
   [ -n "$_seen" ] || return 0
-  _k0=$(set_ips ytp0); _k1=$(set_ips ytp1); _kb=$(set_ips ytbad)
+  _k0=$SNAP_ytp0; _k1=$SNAP_ytp1; _kb=$SNAP_ytbad
   _todo=
   for _ip in $_seen; do
     _skip=0
@@ -633,12 +666,6 @@ daemon() {
   fi
   _tick=0
   while :; do
-    if ! nft list table inet "$TABLE" >/dev/null 2>&1; then
-      ensure_table
-      log "table recreated"
-      _w=$(wanip)
-      [ -n "$_w" ] && [ "$(usable_count)" -ge 1 ] && apply_rules "$_w"
-    fi
     _wan=$(wanip)
     if [ -z "$_wan" ]; then
       table_delete
@@ -666,7 +693,17 @@ daemon() {
     if [ $((_tick % REFRESH_TICKS)) -eq 0 ]; then
       bg_refresh $(( (_tick / REFRESH_TICKS) % 4 ))
     fi
+    if snapshot_load; then
+      SNAP_FRESH=1
+    else
+      ensure_table
+      log "table recreated"
+      _w=$(wanip)
+      [ -n "$_w" ] && [ "$(usable_count)" -ge 1 ] && apply_rules "$_w"
+      if snapshot_load; then SNAP_FRESH=1; else SNAP_FRESH=0; fi
+    fi
     discover "$_tick"
+    SNAP_FRESH=0
   done
 }
 
