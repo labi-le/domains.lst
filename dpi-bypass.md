@@ -524,6 +524,17 @@ the table every 60 s. `/root/ytsteer.sh install` writes both lines, installs
 and enables `/etc/init.d/ytsteer` and seeds the set (`status`, `refresh`,
 `remove`, `uninstall` are the rest). The script is `ytsteer.sh` here.
 
+A fresh DNS answer lands in `yt4` before its IP has a class. The first TCP
+connection can arrive before the daemon finishes the 0.3 s classification
+probe, so steering cannot choose a port yet. Previously that flow went out
+unsteered and on the wrong bit hung for the full client timeout (measured: 6 s
+failure, retry after classification 206 in 0.13 s). The `pre` chain now ends
+the `@ytp0` and `@ytp1` rules with `return`, leaves `@ytbad` unsteered with its
+own `return`, and rejects any remaining TCP 443 SYN to `@yt4` with a TCP
+reset. The first attempt fails in about 2 ms instead of hanging; the client
+opens a new connection after classification and lands in the correct port
+chunk.
+
 QUIC to the video and UI hosts is dropped by the ISP and cannot be steered:
 with the reject lifted, QUIC passed 1/16, 1/8 and 1/8 ports across three
 64-port blocks, the last two being the exact chunks that carry TCP, and 0/12

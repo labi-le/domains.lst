@@ -208,8 +208,10 @@ apply_rules() {
   {
     echo "flush chain inet $TABLE pre"
     echo "flush chain inet $TABLE post"
-    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
-    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1 return"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1 return"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytbad tcp dport 443 ct state new return"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 tcp dport 443 tcp flags syn ct state new counter reject with tcp reset"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 udp dport 443 counter reject"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytui udp dport 443 counter reject"
     _i=0
