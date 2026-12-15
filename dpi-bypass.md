@@ -570,9 +570,10 @@ next pass). `probe` prints the curl exit status as a third field, so a bind
 failure is never confused with a reset or a silent drop.
 
 `--max-time` must be an integer: curl 8.22 on OpenWrt truncates `0.6` to `0`
-and returns `000` after 0.2 ms, which the classifier reads as a bind collision.
-Classification therefore uses `CLASSIFY_TIMEOUT=1`; the pass path answers in
-0.06-0.2 s, so the timeout only bounds the failing bit.
+and returns `000` almost instantly with exit 28. `score_probe` reads that as a
+timeout drop, so a live edge would look dead. Classification therefore uses
+`CLASSIFY_TIMEOUT=1`; the pass path answers in 0.06-0.2 s, so the timeout only
+bounds the failing bit.
 
 **New edge.** `pick_pair` takes one usable block from `STATE`, index:
 `last_octet % ok_blocks`. Probes for bit 0 and bit 1 run in parallel and
