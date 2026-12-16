@@ -203,6 +203,7 @@ restore_ipmap() {
   set -- $_pairs
   _added=0
   while [ $# -ge 2 ]; do
+    add_ip yt4 "$1"
     add_ip "ytp$2" "$1"
     _added=$((_added + 1))
     shift 2
@@ -700,6 +701,7 @@ daemon() {
     else
       ensure_table
       log "table recreated"
+      restore_ipmap
       _w=$(wanip)
       [ -n "$_w" ] && [ "$(usable_count)" -ge 1 ] && apply_rules "$_w"
       if snapshot_load; then SNAP_FRESH=1; else SNAP_FRESH=0; fi
