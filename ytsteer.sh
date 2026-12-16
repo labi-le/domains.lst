@@ -3,6 +3,8 @@ set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 TABLE=ytsteer
+SELF=/usr/bin/ytsteer
+INIT=/etc/init.d/ytsteer
 LOG=/var/log/ytsteer.log
 STATE=/root/ytsteer.state
 IPMAP=/root/ytsteer.ipmap
@@ -719,20 +721,57 @@ cmd_status() {
   tail -n 20 "$LOG" 2>/dev/null
 }
 
+install_self() {
+  if [ "$0" = "$SELF" ]; then
+    chmod 755 "$SELF" || return 1
+    return 0
+  fi
+  cp "$0" "$SELF.tmp" || return 1
+  chmod 755 "$SELF.tmp" || return 1
+  mv -f "$SELF.tmp" "$SELF" || return 1
+}
+
+install_init() {
+  cat > "$INIT" <<'EOF'
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/bin/ytsteer daemon
+	procd_set_param respawn 3600 10 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	/usr/bin/ytsteer table-delete
+}
+EOF
+  chmod 755 "$INIT" || return 1
+}
+
 cmd_install() {
   _host=${1:-}
+  install_self || { echo "install failed: cannot install $SELF" >&2; exit 1; }
+  install_init || { echo "install failed: cannot write $INIT" >&2; exit 1; }
   ensure_table
   dnsmasq_on
   seed "$_host"
-  /etc/init.d/ytsteer enable
-  /etc/init.d/ytsteer restart
+  "$INIT" enable
+  "$INIT" restart
+  rm -f /root/ytsteer.sh
   log "install host=${_host:-none}"
   echo "installed"
 }
 
 cmd_remove() {
-  /etc/init.d/ytsteer stop 2>/dev/null || true
-  /etc/init.d/ytsteer disable 2>/dev/null || true
+  "$INIT" stop 2>/dev/null || true
+  "$INIT" disable 2>/dev/null || true
   table_delete
   dnsmasq_off
   log "removed (service disabled, table deleted, dnsmasq line removed)"
@@ -741,7 +780,7 @@ cmd_remove() {
 
 cmd_uninstall() {
   cmd_remove
-  rm -f /root/ytsteer.sh /etc/init.d/ytsteer "$STATE" "$IPMAP"
+  rm -f "$SELF" "$INIT" /root/ytsteer.sh "$STATE" "$IPMAP"
   log "uninstalled"
   echo "uninstalled"
 }

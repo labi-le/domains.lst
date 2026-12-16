@@ -520,9 +520,10 @@ correct by construction. Addresses come from dnsmasq via
 `nftset=/googlevideo.com/4#inet#ytsteer#yt4` for the video hosts and
 `nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui`
 for the UI hosts; the daemon polls `yt4`, classifies new edges and refreshes
-the table every 60 s. `/root/ytsteer.sh install` writes both lines, installs
-and enables `/etc/init.d/ytsteer` and seeds the set (`status`, `refresh`,
-`remove`, `uninstall` are the rest). The script is `ytsteer.sh` here.
+the table every 60 s. `/usr/bin/ytsteer install` copies the script there if
+needed, writes both lines, installs and enables `/etc/init.d/ytsteer` and
+seeds the set (`status`, `refresh`, `remove`, `uninstall` are the rest). The
+script is `ytsteer.sh` here.
 
 A fresh DNS answer lands in `yt4` before its IP has a class. The first TCP
 connection can arrive before the daemon finishes the 0.3 s classification
@@ -646,7 +647,7 @@ Steady state: 6/6 ranges at 0.25 s, page 200, RSS 1.3 MB, daemon CPU ~0.55%.
 Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
 next refresh; 16 blocks x 4 ports = 64 concurrent NAT ports per class, enough
-for playback but not hundreds of new flows. Rollback is `/root/ytsteer.sh
+for playback but not hundreds of new flows. Rollback is `/usr/bin/ytsteer
 remove` (stops the daemon, deletes the table, reverts the dnsmasq lines). A Lua
 RST watchdog prototype kept off-repo was not deployed: nfqws2 cannot send the
 reset reliably.
@@ -694,7 +695,7 @@ Toggling Wi-Fi or reopening the app forces a fresh lookup. The override is
 hardcoded to a Google frontend and should be revisited if that IP stops
 answering; check the DoH A records first.
 
-`/root/ytsteer.sh remove` does not remove these `address=` lines; it only
+`/usr/bin/ytsteer remove` does not remove these `address=` lines; it only
 strips the `ytsteer` `nftset=` lines. To roll back, delete the four `address=`
 lines from `/etc/dnsmasq.conf` and restart dnsmasq.
 

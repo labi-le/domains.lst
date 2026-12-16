@@ -14,8 +14,8 @@ history only.
 - `murmur/config` -> router `/etc/config/murmur`
 - `pbr` -> router `/etc/init.d/pbr`
 - `proxy-ctl.sh` -> router `/root/proxy-ctl.sh`
-- `ytsteer.sh` -> router `/root/ytsteer.sh`
-- `ytsteer.sh install` also installs router `/etc/init.d/ytsteer` and the dnsmasq `nftset=` lines
+- `ytsteer.sh` -> router `/usr/bin/ytsteer`
+- `ytsteer.sh install` copies the script to `/usr/bin/ytsteer`, installs router `/etc/init.d/ytsteer` and the dnsmasq `nftset=` lines
 - `shell.nix` -> local dev shell for validation and config deploy helpers
 - `fetch-murmur.sh` -> downloads the release binary, compresses it for flash with xz, and prints the checksum
 - `REFERENCE_MAP.md` -> repo-to-router mapping and external source URLs
@@ -80,7 +80,7 @@ ssh router '/root/proxy-ctl.sh check'
 - `VPN-ALL-AUTO` is a `url-test` group over the proxy-provider `stable`.
 - `RULE-SET,warp` routes to `WARP`, which falls back from `WARP-AWG0` (`awg0`) to `WARP-AWG1` (`awg1`) and then `VPN`.
 - Telegram is routed through Belarus (`awg0`): in the `warp` rule set (pbr `Services/telegram.lst` for domains, `Subnets/IPv4/telegram.lst` for the `tproxy_ip4` IP set) → `RULE-SET,warp` → `WARP` (primary `WARP-AWG0`), and direct-to-DC-IP traffic is matched by `tproxy_ip4` → TPROXY → awg0. Not pinned in `hosts`. Direct WAN to Telegram is ISP-blocked and `awg1` cannot reach Telegram, so `awg0` is primary/required. An optional on-router `tg-ws-proxy` (SOCKS5 `:17023`) also exists.
-- `googlevideo` flows are SNAT-steered to source ports with `bit2 == C` by `table inet ytsteer`; nfqws2 desync stays required; rollback `/root/ytsteer.sh remove`.
+- `googlevideo` flows are SNAT-steered to source ports with `bit2 == C` by `table inet ytsteer`; nfqws2 desync stays required; rollback `/usr/bin/ytsteer remove`.
 - `MATCH,DIRECT` remains the final rule.
 
 ## Verification Expectations
