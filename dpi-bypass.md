@@ -651,6 +651,53 @@ remove` (stops the daemon, deletes the table, reverts the dnsmasq lines). A Lua
 RST watchdog prototype kept off-repo was not deployed: nfqws2 cannot send the
 reset reliably.
 
+## Dead Google frontend range (2026-12-16)
+
+Phone YouTube stopped while the rest of the network worked. The phone held
+several TCP connections to `172.217.112-119.4:443` in `SYN_SENT`; those
+addresses answered no SYN-ACK from the LAN either. They are the current A
+records for four YouTube API names:
+
+```
+youtubei.googleapis.com
+youtube.googleapis.com
+youtubeembeddedplayer.googleapis.com
+jnn-pa.googleapis.com
+```
+
+Google Public DNS over DoH returned the same range, so this was not local DNS
+interception. A different Google frontend, `142.251.152.4`, serves all four
+names: TLS completes in 0.04 s and `POST /youtubei/v1/player` answers HTTP 400
+in 0.09 s. `142.251.150.155` also worked; `.150.4` failed intermittently and
+was not used.
+
+The router maps the four names to `142.251.152.4` in `/etc/dnsmasq.conf`
+(appended after the `ytsteer` `nftset=` lines):
+
+```sh
+address=/youtubei.googleapis.com/142.251.152.4
+address=/youtube.googleapis.com/142.251.152.4
+address=/youtubeembeddedplayer.googleapis.com/142.251.152.4
+address=/jnn-pa.googleapis.com/142.251.152.4
+```
+
+`/etc/dnsmasq.conf` is included by the generated dnsmasq config, so these
+survive reboots. `/etc/init.d/dnsmasq reload` did not pick up the change:
+SIGHUP does not re-read `/etc/dnsmasq.conf`. A full
+`/etc/init.d/dnsmasq restart` was required; afterwards all four names resolved
+to `142.251.152.4` and the phone's `SYN_SENT` storm to `172.217.*` stopped.
+`142.251.152.4` is already in the `ytui` set, so QUIC to it stays rejected and
+clients fall back to TCP.
+
+The phone can keep its old DNS answer for the record TTL (about 3 minutes).
+Toggling Wi-Fi or reopening the app forces a fresh lookup. The override is
+hardcoded to a Google frontend and should be revisited if that IP stops
+answering; check the DoH A records first.
+
+`/root/ytsteer.sh remove` does not remove these `address=` lines; it only
+strips the `ytsteer` `nftset=` lines. To roll back, delete the four `address=`
+lines from `/etc/dnsmasq.conf` and restart dnsmasq.
+
 ## Diagnosing the next one
 
 The symptom to recognise is an application that works while one class of its
