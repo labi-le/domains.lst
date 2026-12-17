@@ -514,16 +514,24 @@ Steering chooses the wire port only; nfqws2 still fabricates the ClientHello
 and stays required (with it stopped the same steered flows fail 0/8). The
 table is `table inet ytsteer` with five sets (`yt4` and `ytui` dns feeds,
 `ytp0`/`ytp1` the two classes, `ytbad` unusable): `pre` (mangle-10) marks each
-new LAN flow to a classified edge with `numgen inc mod 16`, and `post`
-(srcnat-1) SNATs the matching class to its 4-port chunk, whose `bit2` is
-correct by construction. Addresses come from dnsmasq via
+new LAN flow to a classified edge with `numgen inc mod 8N` (N usable blocks),
+and `post` (srcnat-1) SNATs the matching class to one of the 8 four-port
+chunks of the block, each chunk's `bit2` correct by construction. The mark
+selects both the block and chunk, using all 32 good-bit ports per block and
+class (512 ports per class across 16 blocks). The 512-port layout, removal of
+the old set on reclass and 60 s strike spacing are in `ytsteer.sh` in this
+repo as of 2026-12-17. The router still runs the previous one-chunk table
+with 64 ports per class until `/usr/bin/ytsteer` is replaced and the service
+restarted. Addresses come from dnsmasq via
 `nftset=/googlevideo.com/4#inet#ytsteer#yt4` for the video hosts and
 `nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui`
 for the UI hosts; the daemon polls `yt4`, classifies new edges and refreshes
 the table every 60 s. `/usr/bin/ytsteer install` copies the script there if
-needed, writes both lines, installs and enables `/etc/init.d/ytsteer` and
-seeds the set (`status`, `refresh`, `remove`, `uninstall` are the rest). The
-script is `ytsteer.sh` here.
+needed, writes both lines, installs and enables `/etc/init.d/ytsteer` with
+two respawned procd instances (`ytsteer` and `dnsdelay` for the `nfqws2`
+queue 301 helper), and seeds the set (`status`, `refresh`, `remove`,
+`uninstall` are the rest). Stopping the service deletes the nft table,
+including the `dnsdelay` queue chain. The script is `ytsteer.sh` here.
 
 A fresh DNS answer lands in `yt4` before its IP has a class. The first TCP
 connection can arrive before the daemon finishes the 0.3 s classification
@@ -531,10 +539,15 @@ probe, so steering cannot choose a port yet. Previously that flow went out
 unsteered and on the wrong bit hung for the full client timeout (measured: 6 s
 failure, retry after classification 206 in 0.13 s). The `pre` chain now ends
 the `@ytp0` and `@ytp1` rules with `return`, leaves `@ytbad` unsteered with its
-own `return`, and rejects any remaining TCP 443 SYN to `@yt4` with a TCP
-reset. The first attempt fails in about 2 ms instead of hanging; the client
-opens a new connection after classification and lands in the correct port
-chunk.
+own `return`, and drops any remaining TCP 443 SYN to `@yt4`. The drop is the
+fallback: a second `nfqws2` instance on queue 301 holds DNS responses whose
+payload contains `googlevideo` for 400 ms, so the watcher finishes
+classification before the client receives the A record. The first SYN then
+gets the mark and SNAT immediately. Measured on a fresh edge: DNS reply 416 ms,
+HTTP 206 with connect 0.058 s and total 0.20 s, drop counter unchanged. If
+that helper is stopped or classification misses the window, the drop path
+costs one SYN retransmit (~1 s); RST was rejected because live streams open
+fresh edges continuously and each reset surfaced as a playback stall.
 
 QUIC to the video and UI hosts is dropped by the ISP and cannot be steered:
 with the reject lifted, QUIC passed 1/16, 1/8 and 1/8 ports across three
@@ -554,9 +567,10 @@ and traffic fails open to plain masquerade, never steering on a guess.
 Tuned 2026-12-14: probe timeout 2 s, a race between the two bit probes with
 early exit, up to 8 new edges classified in parallel per 2 s tick (0.3 s
 while a backlog lasts), refresh in a background subshell, and `ytbad` only on
-the second failure within 10 min (a 1 s timeout had marked three blocks down
-on a transient, hence 2 s). Mechanics and measurements are in "How the daemon
-works" below.
+the second failure within 10 min, at least 60 s after the first (a 1 s timeout
+had marked three blocks down on a transient, hence 2 s; a 1 s client retry no
+longer burns the second strike). Mechanics and measurements are in "How the
+daemon works" below.
 
 ### How the daemon works
 
@@ -587,21 +601,35 @@ timeout drop, so a live edge would look dead. Classification therefore uses
 `CLASSIFY_TIMEOUT=1`; the pass path answers in 0.06-0.2 s, so the timeout only
 bounds the failing bit.
 
+**SNAT port pool.** A 64-port block has 32 ports for each bit, arranged as 8
+four-port chunks per bit. Each chunk is four consecutive ports with the same
+`bit2`, so all 8 chunks of a bit are valid SNAT targets. Marks cycle over
+`8N` values (`N` usable blocks): the mark and the matching `@ytp0`/`@ytp1`
+rule select one block/chunk, and `post` SNATs into that chunk's 4-port range.
+With 16 blocks that is 128 marks and 8 chunks x 4 ports x 16 blocks = 512
+wire ports per class. The one-chunk-per-block table exposed only 64 ports per
+class. A burst of short connections filled them into the ~60 s TIME_WAIT and
+new flows failed or stalled until the entries expired.
+
 **New edge.** `pick_pair` takes one usable block from `STATE`, index:
 `last_octet % ok_blocks`. Probes for bit 0 and bit 1 run in parallel and
 exchange results through `/tmp/ytcls.<pid>.<ip>.{0,1}`; the parent polls
 every 50 ms, the first pass wins, the losing probe is killed. Class =
-winning bit xor `g`; no pass on either bit is `bad`, and a second `bad`
-within 10 min moves the IP to `ytbad` for 30 min (`/root/ytsteer.bad` keeps
-the strikes). The losing probe must not be cleaned up from a background job:
+winning bit xor `g`; no pass on either bit is `bad`, and a second `bad` at
+least 60 s later and within 10 min moves the IP to `ytbad` for 30 min
+(`/root/ytsteer.bad` keeps the strikes). The losing probe must not be cleaned
+up from a background job:
 a `( sleep 3; rm ... ) &` inside `classify_ip` inherits the command
 substitution's stdout and holds the caller for the whole sleep, which cost
 3 s per classification before it was removed.
 
-**Events.** `nft monitor` streams into a FIFO; an `add element inet ytsteer
-yt4` line wakes a discovery pass immediately instead of waiting for the 2 s
-tick. The read end stays open for the whole `while` loop, including the
-discovery body, so `nft monitor` never writes without a reader. A `mkdir`
+**Events.** `nft monitor` streams into a per-daemon FIFO
+(`/tmp/ytsteer.<pid>.fifo`); an `add element inet ytsteer yt4` line wakes a
+discovery pass immediately instead of waiting for the 2 s tick. The read end
+stays open for the whole `while` loop, including the discovery body, so
+`nft monitor` never writes without a reader. The FIFO, monitor pid and refresh
+pid carry the daemon pid so a restart cleanup cannot remove the new daemon's
+files. A `mkdir`
 lock keeps the event watcher and the timer from classifying the same batch
 twice; staleness is measured with `date -r`, because the router has no `stat`
 applet. A pass skipped on a held lock sets `/tmp/ytsteer.pending`, and the
@@ -620,8 +648,8 @@ its `g`, and fewer than 4 `ok` blocks reject the attempt.
 reference IPs (one per class, from `/root/ytsteer.ipmap`) probe each block:
 
 - ref0 passes bit `g` and ref1 passes bit `1-g`: `same`;
-- one passes only the opposite bit: that IP changed class (`reclass`, moved
-  to the other ytp set);
+- one passes only the opposite bit: that IP changed class (`reclass`, removed
+  from the old ytp set before being added to the other);
 - both flip: the block's `g` flips and the rules are rebuilt;
 - neither answers: the block is marked `down` and excluded from `numgen inc
   mod N` and the SNAT rules; if all blocks are down or none usable remain
@@ -631,9 +659,10 @@ reference IPs (one per class, from `/root/ytsteer.ipmap`) probe each block:
 
 **Files.** `/root/ytsteer.state` (block -> `g`, ok/down), `/root/ytsteer.ipmap`
 (IP -> class, kept 2 h), `/root/ytsteer.bad` (strikes, 10 min),
-`/tmp/ytcls.*` (classification race), `/tmp/ytsteer.fifo` and
-`/tmp/ytsteer.mon.pid` (event watcher), `/tmp/ytsteer.refresh.pid` (background
-refresh), `/tmp/ytsteer.pending` (pending discovery). New classes append to
+`/tmp/ytcls.*` (classification race), `/tmp/ytsteer.<pid>.fifo` and
+`/tmp/ytsteer.<pid>.mon.pid` (event watcher),
+`/tmp/ytsteer.<pid>.refresh.pid` (background refresh), `/tmp/ytsteer.pending`
+(pending discovery). New classes append to
 `ipmap`; restores do not rewrite it, and `ipmap_prune` rewrites the file only
 when an expired or duplicate row is present. The loop wakes every 2 s, or
 0.3 s while `yt4` holds more than `MAXIP` (8) unclassified addresses.
@@ -646,11 +675,12 @@ Steady state: 6/6 ranges at 0.25 s, page 200, RSS 1.3 MB, daemon CPU ~0.55%.
 
 Limits: a client bypassing the router's DNS never enters `yt4` and is not
 steered; the model is IPv4-only (AAAA filtered); `C` drift is rewritten by the
-next refresh; 16 blocks x 4 ports = 64 concurrent NAT ports per class, enough
-for playback but not hundreds of new flows. Rollback is `/usr/bin/ytsteer
-remove` (stops the daemon, deletes the table, reverts the dnsmasq lines). A Lua
-RST watchdog prototype kept off-repo was not deployed: nfqws2 cannot send the
-reset reliably.
+next refresh; 16 blocks x 8 chunks x 4 ports = 512 concurrent NAT ports per
+class (the older 4-port-per-block layout exposed only 64; bursts filled them
+into 60 s TIME_WAIT and stalled new flows). Rollback is
+`/usr/bin/ytsteer remove` (stops the daemon, deletes the table, reverts the
+dnsmasq lines). A Lua RST watchdog prototype kept off-repo was not deployed:
+nfqws2 cannot send the reset reliably.
 
 ## Dead Google frontend range (2026-12-16)
 
@@ -698,6 +728,30 @@ answering; check the DoH A records first.
 `/usr/bin/ytsteer remove` does not remove these `address=` lines; it only
 strips the `ytsteer` `nftset=` lines. To roll back, delete the four `address=`
 lines from `/etc/dnsmasq.conf` and restart dnsmasq.
+
+Rechecked 2026-12-17: `172.217.112-119.4` still answered no TCP from the
+router (0/40) or LAN (0/24), while `142.251.152.4` and `142.251.150.155`
+answered. The phone held about 60 flows to the dead range in `SYN_SENT`.
+Public DNS still returned the dead range for ten uncovered names:
+
+```
+www.googleapis.com
+play.googleapis.com
+android.googleapis.com
+firebaselogging.googleapis.com
+firebaselogging-pa.googleapis.com
+youtube-analytics.googleapis.com
+youtube-analytics-pa.googleapis.com
+fcmregistrations.googleapis.com
+identitytoolkit.googleapis.com
+securetoken.googleapis.com
+```
+
+All ten completed TLS against `142.251.152.4` (HTTP 404 on root). The router
+still overrides only the four names above. Avoid a broad
+`address=/googleapis.com/...`: it would also send healthy `oauth2`,
+`safebrowsing`, `fcm` and `storage` endpoints to one fixed frontend. Add
+explicit `address=` lines per name when needed.
 
 ## Diagnosing the next one
 

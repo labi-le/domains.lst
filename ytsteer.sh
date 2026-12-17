@@ -80,6 +80,7 @@ ensure_table() {
   nft add set inet "$TABLE" ytui '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
   nft add chain inet "$TABLE" pre '{ type filter hook prerouting priority -160; policy accept; }' 2>/dev/null || true
   nft add chain inet "$TABLE" post '{ type nat hook postrouting priority 99; policy accept; }' 2>/dev/null || true
+  nft add chain inet "$TABLE" dnsdelay '{ type filter hook output priority -150; policy accept; }' 2>/dev/null || true
   restore_ipmap
 }
 
@@ -236,23 +237,31 @@ apply_rules() {
     log "apply: no usable blocks"
     return 1
   fi
+  _m=$((_n * 8))
   {
     echo "flush chain inet $TABLE pre"
     echo "flush chain inet $TABLE post"
-    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1 return"
-    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_n offset 1 return"
+    echo "flush chain inet $TABLE dnsdelay"
+    echo "add rule inet $TABLE dnsdelay oifname \"$LANIF\" ip saddr $LAN ip daddr $LAN udp sport 53 queue num 301 bypass"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct state new counter ct mark set numgen inc mod $_m offset 1 return"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct state new counter ct mark set numgen inc mod $_m offset 1 return"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytbad tcp dport 443 ct state new return"
-    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 tcp dport 443 tcp flags syn ct state new counter reject with tcp reset"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 tcp dport 443 tcp flags syn ct state new counter drop"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 udp dport 443 counter reject"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytui udp dport 443 counter reject"
     _i=0
     while [ $# -ge 2 ]; do
       _b=$1; _g=$2; shift 2
       _i=$((_i + 1))
-      _c0=$(( _b + 4 * _g ))
-      _c1=$(( _b + 4 * (1 - _g) ))
-      echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct mark $_i counter snat ip to $_wan:$_c0-$((_c0+3))"
-      echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct mark $_i counter snat ip to $_wan:$_c1-$((_c1+3))"
+      _c=0
+      while [ "$_c" -lt 8 ]; do
+        _mk=$(((_i - 1) * 8 + _c + 1))
+        _c0=$(( _b + 8 * _c + 4 * _g ))
+        _c1=$(( _b + 8 * _c + 4 * (1 - _g) ))
+        echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp0 tcp dport 443 ct mark $_mk counter snat ip to $_wan:$_c0-$((_c0+3))"
+        echo "add rule inet $TABLE post oifname \"$WANIF\" ip saddr $LAN ip daddr @ytp1 tcp dport 443 ct mark $_mk counter snat ip to $_wan:$_c1-$((_c1+3))"
+        _c=$((_c + 1))
+      done
     done
   } | nft -f - || { log "apply: nft batch failed"; return 1; }
   log "applied blocks=$_n wan=$_wan"
@@ -361,15 +370,18 @@ classify_ip() {
 }
 
 bad_strike() {
-  _ip=$1; _f=/root/ytsteer.bad
-  _c=$(awk -v ip="$_ip" -v now="$(date +%s)" '$1==ip && (now-$2)<600 {print 1; exit}' "$_f" 2>/dev/null)
-  if [ -n "$_c" ]; then
+  _ip=$1; _f=/root/ytsteer.bad; _now=$(date +%s)
+  _age=$(awk -v ip="$_ip" -v now="$_now" '$1==ip && now-$2>=0 && now-$2<600 {print now-$2; exit}' "$_f" 2>/dev/null)
+  if [ -n "$_age" ] && [ "$_age" -lt 60 ]; then
+    return 1
+  fi
+  if [ -n "$_age" ]; then
     awk -v ip="$_ip" '$1!=ip' "$_f" > "$_f.t" 2>/dev/null &&
       cat "$_f.t" > "$_f" && rm -f "$_f.t"
     return 0
   fi
-  printf '%s %s\n' "$_ip" "$(date +%s)" >> "$_f"
-  awk -v now="$(date +%s)" '$2+0 > now-600' "$_f" > "$_f.t" 2>/dev/null &&
+  printf '%s %s\n' "$_ip" "$_now" >> "$_f"
+  awk -v now="$_now" '$2+0 > now-600' "$_f" > "$_f.t" 2>/dev/null &&
     cat "$_f.t" > "$_f" && rm -f "$_f.t"
   return 1
 }
@@ -528,10 +540,12 @@ refresh() {
         ;;
       flip:same)
         log "reclass ref=$_r0 0->1"
+        nft delete element inet "$TABLE" ytp0 "{ $_r0 }" 2>/dev/null || true
         add_ip ytp1 "$_r0"; ipmap_put "$_r0" 1; _a0=0
         ;;
       same:flip)
         log "reclass ref=$_r1 1->0"
+        nft delete element inet "$TABLE" ytp1 "{ $_r1 }" 2>/dev/null || true
         add_ip ytp0 "$_r1"; ipmap_put "$_r1" 0; _a1=0
         ;;
       flip:skip|flip:none)
@@ -583,7 +597,7 @@ refresh() {
 }
 
 bg_refresh() {
-  _rp=/tmp/ytsteer.refresh.pid
+  _rp=/tmp/ytsteer.$$.refresh.pid
   if [ -f "$_rp" ]; then
     _op=$(cat "$_rp" 2>/dev/null)
     if [ -n "$_op" ] && kill -0 "$_op" 2>/dev/null; then
@@ -628,19 +642,21 @@ seed() {
 }
 
 watch_events() {
-  _fifo=/tmp/ytsteer.fifo
-  rm -f "$_fifo"
+  _fifo=/tmp/ytsteer.$$.fifo
+  _mpf=/tmp/ytsteer.$$.mon.pid
+  rm -f "$_fifo" "$_mpf"
   mkfifo "$_fifo" 2>/dev/null || return 0
   while :; do
     nft monitor 2>/dev/null > "$_fifo" &
     _mp=$!
-    printf '%s\n' "$_mp" > /tmp/ytsteer.mon.pid
+    printf '%s\n' "$_mp" > "$_mpf"
     while IFS= read -r _l; do
       case "$_l" in
-        "add element inet $TABLE yt4 "*) sleep 0.2; discover 0 ;;
+        "add element inet $TABLE yt4 "*) discover 0 ;;
       esac
     done < "$_fifo"
     kill "$_mp" 2>/dev/null
+    rm -f "$_mpf"
     sleep 2
   done
 }
@@ -650,12 +666,12 @@ daemon() {
   log "daemon start"
   _cleanup() {
     kill "$_watch" 2>/dev/null
-    _mp=$(cat /tmp/ytsteer.mon.pid 2>/dev/null)
+    _mp=$(cat /tmp/ytsteer.$$.mon.pid 2>/dev/null)
     [ -n "$_mp" ] && kill "$_mp" 2>/dev/null
-    _rp=$(cat /tmp/ytsteer.refresh.pid 2>/dev/null)
+    _rp=$(cat /tmp/ytsteer.$$.refresh.pid 2>/dev/null)
     [ -n "$_rp" ] && kill "$_rp" 2>/dev/null
     lock_release disc
-    rm -f /tmp/ytsteer.fifo /tmp/ytsteer.mon.pid "$PENDFLAG"
+    rm -f /tmp/ytsteer.$$.fifo /tmp/ytsteer.$$.mon.pid /tmp/ytsteer.$$.refresh.pid "$PENDFLAG"
     exit 0
   }
   trap _cleanup TERM INT EXIT
@@ -742,11 +758,22 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	procd_open_instance
+	procd_open_instance ytsteer
 	procd_set_param command /usr/bin/ytsteer daemon
 	procd_set_param respawn 3600 10 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
+	procd_close_instance
+	procd_open_instance dnsdelay
+	procd_set_param command /usr/bin/nfqws2 \
+		--qnum=301 --filter-udp=* --payload=dns_response \
+		--lua-init=@/etc/nfqws2/lua/zapret-lib.lua \
+		--lua-init=@/etc/nfqws2/lua/zapret-antidpi.lua \
+		--lua-init=@/etc/nfqws2/lua/zapret-auto.lua \
+		--lua-desync=condition:iff=cond_payload_str:pattern=googlevideo \
+		--lua-desync=send:delay=400 --lua-desync=drop \
+		--user=nobody --chdir=/tmp
+	procd_set_param respawn 3600 10 0
 	procd_close_instance
 }
 
