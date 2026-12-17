@@ -518,11 +518,11 @@ new LAN flow to a classified edge with `numgen inc mod 8N` (N usable blocks),
 and `post` (srcnat-1) SNATs the matching class to one of the 8 four-port
 chunks of the block, each chunk's `bit2` correct by construction. The mark
 selects both the block and chunk, using all 32 good-bit ports per block and
-class (512 ports per class across 16 blocks). The 512-port layout, removal of
-the old set on reclass and 60 s strike spacing are in `ytsteer.sh` in this
-repo as of 2026-12-17. The router still runs the previous one-chunk table
-with 64 ports per class until `/usr/bin/ytsteer` is replaced and the service
-restarted. Addresses come from dnsmasq via
+class (512 ports per class across 16 blocks). Deployed to the router on
+2026-12-17 together with removal of the old set on reclass and the 60 s
+strike spacing. After redeploy, 70 rapid connections to one live edge all
+passed; conntrack showed class0 using 172 of 512 ports and class1 using 120
+of 512 ports, above the old 64-port ceiling. Addresses come from dnsmasq via
 `nftset=/googlevideo.com/4#inet#ytsteer#yt4` for the video hosts and
 `nftset=/youtube.com/youtubei.googleapis.com/ytimg.com/ggpht.com/youtu.be/4#inet#ytsteer#ytui`
 for the UI hosts; the daemon polls `yt4`, classifies new edges and refreshes
