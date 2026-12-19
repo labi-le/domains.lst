@@ -19,6 +19,14 @@ MAXIP=8
 PROBE_TIMEOUT=${PROBE_TIMEOUT:-2}
 CLASSIFY_TIMEOUT=${CLASSIFY_TIMEOUT:-1}
 PENDFLAG=/tmp/ytsteer.pending
+FRONTEND_STATE=${FRONTEND_STATE:-/root/ytsteer.frontend}
+FRONTEND_FAILS=/tmp/ytsteer.frontend.fails
+FRONTEND_BEGIN='# ytsteer-frontend begin'
+FRONTEND_END='# ytsteer-frontend end'
+FRONTEND_LEGACY_CONF=/etc/ytsteer-frontend.conf
+FRONTEND_HOSTS="youtube.com youtubei.googleapis.com youtube.googleapis.com youtubeembeddedplayer.googleapis.com jnn-pa.googleapis.com"
+FRONTEND_PROBE_HOSTS="www.youtube.com youtubei.googleapis.com"
+FRONTEND_DISCOVER="s.ytimg.com yt3.ggpht.com youtube-ui.l.google.com wide-youtube.l.google.com i.ytimg.com www.gstatic.com www.google.com play.googleapis.com"
 SNAP_yt4=
 SNAP_ytp0=
 SNAP_ytp1=
@@ -71,6 +79,166 @@ bit_pass() {
   echo u
 }
 
+frontend_current() {
+  [ -f "$FRONTEND_STATE" ] && awk 'NF { print $1; exit }' "$FRONTEND_STATE" 2>/dev/null
+}
+
+frontend_fails() {
+  _f=$(cat "$FRONTEND_FAILS" 2>/dev/null)
+  case "$_f" in ''|*[!0-9]*) _f=0 ;; esac
+  echo "$_f"
+}
+
+frontend_pin() {
+  _ip=$1
+  [ -n "$_ip" ] || return 0
+  nft flush set inet "$TABLE" ytui_pin 2>/dev/null || true
+  nft add element inet "$TABLE" ytui_pin "{ $_ip }" 2>/dev/null || true
+}
+
+frontend_restore_ytui() {
+  _ip=$(frontend_current)
+  [ -n "$_ip" ] || return 0
+  frontend_pin "$_ip"
+}
+
+frontend_probe_ip() {
+  _ip=$1
+  [ -n "$_ip" ] || return 1
+  for _h in $FRONTEND_PROBE_HOSTS; do
+    _o=$(curl -sk -o /dev/null --connect-timeout 2 --max-time 3 --resolve "$_h:443:$_ip" \
+      -w '%{http_code}' "https://$_h/" 2>/dev/null)
+    _rc=$?
+    [ "$_rc" = 0 ] || return 1
+    case "$_o" in
+      [1-5][0-9][0-9]) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+frontend_dns_a() {
+  _h=$1
+  _r=$(nslookup "$_h" 127.0.0.1 2>/dev/null |
+    awk '$1=="Address:" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2 }')
+  if [ -z "$_r" ]; then
+    _r=$(curl -sk --max-time 4 "https://dns.google/resolve?name=$_h&type=A" 2>/dev/null |
+      grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | cut -d'"' -f4)
+  fi
+  [ -n "$_r" ] && printf '%s\n' "$_r"
+}
+
+frontend_candidates() {
+  for _h in $FRONTEND_DISCOVER; do
+    frontend_dns_a "$_h"
+  done | awk 'NF && !seen[$1]++ { print $1 }'
+}
+
+frontend_write_conf() {
+  _ip=$1
+  _tmp=/tmp/dnsmasq.conf.ytsteer.$$
+  awk -v b="$FRONTEND_BEGIN" -v e="$FRONTEND_END" '
+    $0 == b { skip=1; next }
+    skip { if ($0 == e) skip=0; next }
+    /^address=\/(youtube[.]com|youtubei[.]googleapis[.]com|youtube[.]googleapis[.]com|youtubeembeddedplayer[.]googleapis[.]com|jnn-pa[.]googleapis[.]com)\// { next }
+    /^conf-file=.*ytsteer-frontend[.]conf$/ { next }
+    { print }
+  ' /etc/dnsmasq.conf > "$_tmp" || return 1
+  {
+    printf '%s\n' "$FRONTEND_BEGIN"
+    for _h in $FRONTEND_HOSTS; do
+      printf 'address=/%s/%s\n' "$_h" "$_ip"
+    done
+    printf '%s\n' "$FRONTEND_END"
+  } >> "$_tmp" || { rm -f "$_tmp"; return 1; }
+  FRONT_CHANGED=0
+  cmp -s "$_tmp" /etc/dnsmasq.conf 2>/dev/null || FRONT_CHANGED=1
+  if [ "$FRONT_CHANGED" = 1 ]; then
+    if ! dnsmasq --test -C "$_tmp" >/dev/null 2>&1; then
+      rm -f "$_tmp"
+      log "frontend bad dnsmasq config ip=$_ip"
+      return 1
+    fi
+    cat "$_tmp" > /etc/dnsmasq.conf || { rm -f "$_tmp"; return 1; }
+  fi
+  rm -f "$_tmp"
+  return 0
+}
+
+frontend_install() {
+  _ip=$1
+  [ -n "$_ip" ] || return 1
+  frontend_write_conf "$_ip" || return 1
+  _cur=$(frontend_current)
+  if [ "$_cur" != "$_ip" ]; then
+    printf '%s\n' "$_ip" > "$FRONTEND_STATE.tmp" &&
+      cat "$FRONTEND_STATE.tmp" > "$FRONTEND_STATE" &&
+      rm -f "$FRONTEND_STATE.tmp"
+  fi
+  frontend_pin "$_ip"
+  if [ "$FRONT_CHANGED" = 1 ]; then
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+    log "frontend dnsmasq restarted ip=$_ip"
+  fi
+  return 0
+}
+
+frontend_rotate() {
+  _old=$1
+  _new=
+  _n=0
+  for _ip in $(frontend_candidates); do
+    [ "$_ip" = "$_old" ] && continue
+    _n=$((_n + 1))
+    [ "$_n" -gt 16 ] && break
+    if frontend_probe_ip "$_ip"; then
+      _new=$_ip
+      break
+    fi
+  done
+  if [ -z "$_new" ]; then
+    log "frontend no candidate old=${_old:-none}"
+    return 1
+  fi
+  frontend_install "$_new" || return 1
+  printf '0\n' > "$FRONTEND_FAILS"
+  log "frontend switch old=${_old:-none} new=$_new"
+  return 0
+}
+
+frontend_check() {
+  lock_acquire front 120 || { log "frontend check busy"; return 0; }
+  _cur=$(frontend_current)
+  if [ -z "$_cur" ]; then
+    log "frontend no state"
+    frontend_rotate ""
+    lock_release front
+    return 0
+  fi
+  if frontend_probe_ip "$_cur"; then
+    _f=$(frontend_fails)
+    if [ "$_f" != 0 ]; then
+      printf '0\n' > "$FRONTEND_FAILS"
+      log "frontend up ip=$_cur"
+    fi
+    frontend_install "$_cur"
+    lock_release front
+    return 0
+  fi
+  _f=$(frontend_fails)
+  _f=$((_f + 1))
+  printf '%s\n' "$_f" > "$FRONTEND_FAILS"
+  log "frontend dead ip=$_cur fails=$_f"
+  if [ "$_f" -ge 2 ]; then
+    frontend_rotate "$_cur"
+  else
+    frontend_pin "$_cur"
+  fi
+  lock_release front
+  return 0
+}
+
 ensure_table() {
   nft add table inet "$TABLE" 2>/dev/null || true
   nft add set inet "$TABLE" yt4 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
@@ -78,10 +246,12 @@ ensure_table() {
   nft add set inet "$TABLE" ytp1 '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
   nft add set inet "$TABLE" ytbad '{ type ipv4_addr; flags timeout; timeout 30m; }' 2>/dev/null || true
   nft add set inet "$TABLE" ytui '{ type ipv4_addr; flags timeout; timeout 1h; }' 2>/dev/null || true
+  nft add set inet "$TABLE" ytui_pin '{ type ipv4_addr; }' 2>/dev/null || true
   nft add chain inet "$TABLE" pre '{ type filter hook prerouting priority -160; policy accept; }' 2>/dev/null || true
   nft add chain inet "$TABLE" post '{ type nat hook postrouting priority 99; policy accept; }' 2>/dev/null || true
   nft add chain inet "$TABLE" dnsdelay '{ type filter hook output priority -150; policy accept; }' 2>/dev/null || true
   restore_ipmap
+  frontend_restore_ytui
 }
 
 table_delete() {
@@ -249,6 +419,7 @@ apply_rules() {
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 tcp dport 443 tcp flags syn ct state new counter drop"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @yt4 udp dport 443 counter reject"
     echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytui udp dport 443 counter reject"
+    echo "add rule inet $TABLE pre iifname \"$LANIF\" ip saddr $LAN ip daddr @ytui_pin udp dport 443 counter reject with icmp port-unreachable"
     _i=0
     while [ $# -ge 2 ]; do
       _b=$1; _g=$2; shift 2
@@ -605,7 +776,7 @@ bg_refresh() {
     fi
     rm -f "$_rp"
   fi
-  ( refresh "${1:-0}"; ipmap_prune; rm -f "$_rp" ) &
+  ( refresh "${1:-0}"; ipmap_prune; frontend_check; rm -f "$_rp" ) &
   echo $! > "$_rp"
 }
 
@@ -627,10 +798,16 @@ dnsmasq_on() {
 }
 
 dnsmasq_off() {
-  awk '/inet#ytsteer#yt(4|ui)/{f=1} END{exit !f}' /etc/dnsmasq.conf 2>/dev/null || return 0
-  awk '!/inet#ytsteer#yt(4|ui)/' /etc/dnsmasq.conf > /tmp/dnsmasq.conf.yt.tmp &&
+  awk -v b="$FRONTEND_BEGIN" -v e="$FRONTEND_END" '
+    $0 == b { skip=1; next }
+    skip { if ($0 == e) skip=0; next }
+    /inet#ytsteer#yt(4|ui)/ { next }
+    /^address=\/(youtube[.]com|youtubei[.]googleapis[.]com|youtube[.]googleapis[.]com|youtubeembeddedplayer[.]googleapis[.]com|jnn-pa[.]googleapis[.]com)\// { next }
+    /^conf-file=.*ytsteer-frontend[.]conf$/ { next }
+    { print }
+  ' /etc/dnsmasq.conf > /tmp/dnsmasq.conf.yt.tmp &&
     cat /tmp/dnsmasq.conf.yt.tmp > /etc/dnsmasq.conf
-  rm -f /tmp/dnsmasq.conf.yt.tmp
+  rm -f /tmp/dnsmasq.conf.yt.tmp "$FRONTEND_LEGACY_CONF"
   /etc/init.d/dnsmasq restart
   log "dnsmasq nftset disabled"
 }
@@ -664,6 +841,7 @@ watch_events() {
 daemon() {
   ensure_table
   log "daemon start"
+  frontend_check
   _cleanup() {
     kill "$_watch" 2>/dev/null
     _mp=$(cat /tmp/ytsteer.$$.mon.pid 2>/dev/null)
@@ -671,6 +849,7 @@ daemon() {
     _rp=$(cat /tmp/ytsteer.$$.refresh.pid 2>/dev/null)
     [ -n "$_rp" ] && kill "$_rp" 2>/dev/null
     lock_release disc
+    lock_release front
     rm -f /tmp/ytsteer.$$.fifo /tmp/ytsteer.$$.mon.pid /tmp/ytsteer.$$.refresh.pid "$PENDFLAG"
     exit 0
   }
@@ -730,9 +909,11 @@ daemon() {
 cmd_status() {
   nft list table inet "$TABLE" 2>&1 || true
   echo "--- sets"
-  for s in yt4 ytui ytp0 ytp1 ytbad; do
+  for s in yt4 ytui ytp0 ytp1 ytbad ytui_pin; do
     echo "$s: $(set_ips "$s" | wc -l)"
   done
+  echo "--- frontend"
+  frontend_current
   echo "--- state"
   cat "$STATE" 2>/dev/null
   echo "--- log"
@@ -809,14 +990,20 @@ cmd_remove() {
 
 cmd_uninstall() {
   cmd_remove
-  rm -f "$SELF" "$INIT" /root/ytsteer.sh "$STATE" "$IPMAP"
+  rm -f "$SELF" "$INIT" /root/ytsteer.sh "$STATE" "$IPMAP" "$FRONTEND_STATE" "$FRONTEND_FAILS" "$FRONTEND_LEGACY_CONF"
   log "uninstalled"
   echo "uninstalled"
 }
 
 cmd_refresh() {
   refresh
+  frontend_check
   cmd_status >/dev/null 2>&1 || true
+}
+
+cmd_frontend() {
+  ensure_table
+  frontend_check
 }
 
 case "${1:-}" in
@@ -825,7 +1012,8 @@ case "${1:-}" in
   remove) cmd_remove ;;
   uninstall) cmd_uninstall ;;
   refresh) cmd_refresh ;;
+  frontend) cmd_frontend ;;
   status) cmd_status ;;
   table-delete) table_delete ;;
-  *) echo "usage: $0 install [host]|remove|uninstall|status|refresh|table-delete|daemon" >&2; exit 2 ;;
+  *) echo "usage: $0 install [host]|remove|uninstall|status|refresh|frontend|table-delete|daemon" >&2; exit 2 ;;
 esac

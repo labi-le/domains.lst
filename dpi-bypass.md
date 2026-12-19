@@ -753,6 +753,87 @@ still overrides only the four names above. Avoid a broad
 `safebrowsing`, `fcm` and `storage` endpoints to one fixed frontend. Add
 explicit `address=` lines per name when needed.
 
+## Second dead frontend range (2026-12-19)
+
+PC YouTube failed again. The PC held `SYN_SENT` to
+`142.251.152.4` and `142.251.157.4`, the A records for `www.youtube.com`.
+Public DNS returned the same answers, so this was not local DNS. From the
+router only `142.251.151.4` accepted TCP in the whole `142.251.150-157.4`
+range, and it stalled TLS for YouTube SNI; `142.251.150.155` served all the
+name set with normal TLS and HTTP codes:
+
+```
+www.youtube.com            200
+youtube.com                301
+m.youtube.com              302
+music.youtube.com          200
+youtubei.googleapis.com    405
+youtube.googleapis.com     404
+youtubeembeddedplayer.googleapis.com  404
+jnn-pa.googleapis.com      404
+```
+
+`accounts.youtube.com`, `consent.youtube.com` and `m.youtube.com` returned
+the same codes and redirects on `142.251.150.155` as on their old IPs, so
+the blanket `youtube.com` override changes no response.
+
+The frontend IP is now managed automatically by `ytsteer`. It keeps the
+current value in `/root/ytsteer.frontend` and rewrites this marked block in
+`/etc/dnsmasq.conf`:
+
+```sh
+# ytsteer-frontend begin
+address=/youtube.com/<ip>
+address=/youtubei.googleapis.com/<ip>
+address=/youtube.googleapis.com/<ip>
+address=/youtubeembeddedplayer.googleapis.com/<ip>
+address=/jnn-pa.googleapis.com/<ip>
+# ytsteer-frontend end
+```
+
+Do not move those lines into a separate `conf-file=`. On 2026-12-19 moving
+them to `/etc/ytsteer-frontend.conf` took DNS down: dnsmasq runs under
+`/sbin/ujail` with a read allowlist that includes `/etc/dnsmasq.conf` but not
+the new file, so it logged `cannot read /etc/ytsteer-frontend.conf: No such
+file or directory`, failed to start and crash-looped. Restoring the backup
+brought DNS back; the block belongs directly in `/etc/dnsmasq.conf`.
+
+`frontend_check` runs at daemon start and after every background refresh
+(about 60 s). It probes the pinned IP with `www.youtube.com` and
+`youtubei.googleapis.com` SNI. One failed check logs
+`frontend dead ip=<ip> fails=1` and keeps the IP. A second failure rotates:
+`frontend_candidates` collects A records for `s.ytimg.com`, `yt3.ggpht.com`,
+`youtube-ui.l.google.com`, `wide-youtube.l.google.com`, `i.ytimg.com`,
+`www.gstatic.com`, `www.google.com` and `play.googleapis.com` through
+`nslookup` on `127.0.0.1`, falling back to `https://dns.google/resolve` when
+local lookup is empty. Up to 16 candidates are probed against both SNI. The
+first one that answers is installed:
+
+- `/etc/dnsmasq.conf` is rewritten with the marked block above and validated
+  with `dnsmasq --test` before replacing the file;
+- dnsmasq is restarted only when the file changed;
+- `/root/ytsteer.frontend` is updated;
+- `nft flush set inet ytsteer ytui_pin` and `nft add element` replace the
+  pinned address, and `apply_rules` rejects UDP/443 to `@ytui_pin` in the
+  `ytsteer` prerouting chain;
+- the failure counter is reset and the log gets `frontend switch old=<old>
+  new=<new>`.
+
+`/usr/bin/ytsteer frontend` runs one check by hand. `ytsteer remove` strips
+the marked block from `/etc/dnsmasq.conf`; `uninstall` also removes the state
+file. The old `/etc/nftables.d/90-ytui-quic.nft` and `fw4` chain `ytui_quic`
+were removed because `ytui_pin` now handles QUIC rejection in the `ytsteer`
+table.
+
+Automated test on 2026-12-19 (service stopped, state and config pushed to
+`192.0.2.1`): first `ytsteer frontend` stayed on the dead address and wrote
+`fails=1`; second rotated to `74.125.205.198`, rewrote the marked block,
+restarted dnsmasq and resolved `www.youtube.com` to the new address; a third
+run left state and config unchanged; dnsmasq stayed running. From the PC
+after rotation: `getent hosts www.youtube.com` returns `74.125.205.198`,
+`www.youtube.com` is 200 in 0.25 s, `youtubei.googleapis.com` is 405,
+`music.youtube.com` is 200, and HTTP/3 to the pinned address fails in 9 ms.
+
 ## Diagnosing the next one
 
 The symptom to recognise is an application that works while one class of its
