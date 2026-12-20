@@ -11,5 +11,4 @@ ifconfig.io
 mcp.context7.com
 wiki.malw.link
 xiaomimimo.com
-byesu.com
 typesafe.ai
