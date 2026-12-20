@@ -59,4 +59,11 @@
 +antgroup.com
 +antfin.com
 +antgroup-inc.cn
+
+# + byesu.com
+#   Measured 2026-12-20 from a client behind the router: direct TLS to the
+#   real IP completes only with zapret stopped or the name excluded. With
+#   desync applied the handshake hangs to timeout, so the catch-all breaks it
+#   rather than the ISP. Keep it out of the bypass, and out of the VPN list.
++byesu.com
 -cloudfront.net
