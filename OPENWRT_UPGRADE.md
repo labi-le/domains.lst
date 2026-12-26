@@ -75,6 +75,19 @@ The detailed procedure and recovery notes are also stored with the staging artif
 - The boot STUN lookup fails before WAN/DNS is ready. Set `upnpd.config.external_iface='wan'` and `upnpd.config.use_stun='0'`; WAN has a public address directly.
 - `/etc/init.d/miniupnpd` is patched to return without starting procd when the `wan` device is not available yet. The `50-miniupnpd` hotplug handler starts the service after `ifup wan`; this removes the early failed instance and the `external interface not found` startup error. The patched init script is listed in `/etc/sysupgrade.conf`.
 
+### Flow offloading
+
+- On 25.12.7 with kernel `6.12.122`, `fw4` flow offloading stalls forwarded TCP downloads from some Cloudflare addresses used by `cloud.stencil.so` and `cdn.stencil.so` after roughly 20 KB. Router-local requests and VPN-routed traffic are unaffected.
+- `nfqws2-keenetic` is not the cause: stopping it while flow offloading was enabled did not change the stall. Disabling both software and hardware flow offloading fixed it immediately; the full 177 KB JS asset downloads in about 0.05 s.
+- Keep these disabled in `/etc/config/firewall`:
+
+```text
+firewall.@defaults[0].flow_offloading='0'
+firewall.@defaults[0].flow_offloading_hw='0'
+```
+
+- `cloud.stencil.so` then resolves to its real Cloudflare address and works directly without a `vpn` rule.
+
 ### User shell and SSH
 
 - The original root shell is `/usr/bin/fish`. Do not restore `/etc/passwd` with that shell before the `fish` package is installed; otherwise dropbear/sshd cannot execute commands and the router looks inaccessible over SSH.

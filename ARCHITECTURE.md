@@ -131,3 +131,4 @@ vmess nodes are unaffected.
 - murmur watches the rule files and reloads them by itself, so a later pbr run does not need a restart. The log line is `[Provider] <name>'s content update`.
 - pbr reads `/etc/murmur/config.yaml` directly. It must not ask which process holds the tproxy port: it runs before the proxy does.
 - The temporary binary staging path must not reuse `/tmp/murmur.d`, because that path is the runtime directory.
+- Keep `firewall.flow_offloading` and `firewall.flow_offloading_hw` disabled on OpenWrt 25.12.7: with either enabled, forwarded large Cloudflare responses such as `cdn.stencil.so` stall after about 20 KB. Router-local and VPN-routed connections are unaffected. See `OPENWRT_UPGRADE.md`.
