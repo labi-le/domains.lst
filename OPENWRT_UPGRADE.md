@@ -67,13 +67,13 @@ The detailed procedure and recovery notes are also stored with the staging artif
 
 - With `wan6` disabled, banip 1.9.2 exits with `no wan interface 'wan6'` when `ban_protov6=1` and `ban_ifv6='wan6'`.
 - Set `banip.global.ban_protov6=0` and remove `ban_ifv6`.
-- The `tor.v4` feed fails from the router with an SSL record error against its upstream URL; the other feeds load and banip stays active.
+- The default `tor` feed URL (`dan.me.uk`) fails from the router with an SSL record error. `/etc/banip/banip.feeds` points `tor` at `https://check.torproject.org/torbulkexitlist`; the file is listed in `/etc/sysupgrade.conf` so the override survives upgrades. The `tor.v4` feed loads successfully.
 
 ### miniupnpd
 
 - Config lives in `/etc/config/upnpd`.
 - The boot STUN lookup fails before WAN/DNS is ready. Set `upnpd.config.external_iface='wan'` and `upnpd.config.use_stun='0'`; WAN has a public address directly.
-- A first early-boot log line `external interface not found` can still appear before DHCP completes. Procd restarts the service and it comes up normally on ports 5000 and 5351.
+- `/etc/init.d/miniupnpd` is patched to return without starting procd when the `wan` device is not available yet. The `50-miniupnpd` hotplug handler starts the service after `ifup wan`; this removes the early failed instance and the `external interface not found` startup error. The patched init script is listed in `/etc/sysupgrade.conf`.
 
 ### User shell and SSH
 
@@ -122,6 +122,5 @@ The router uses the `ytsteer` 0.1.1-r1 `.apk` built against the OpenWrt 25.12.7 
 
 ## Remaining known issues
 
-- `banip` feed `tor.v4` fails with an upstream SSL record error from the router; other feeds remain active.
-- `miniupnpd` logs an initial early-boot `external interface not found` line before procd restarts it; the service ends up running.
 - `/etc/init.d/pbr status` prints its usage; use `pbr start` or inspect `/tmp/murmur.d/rules` and `nft` tables instead.
+- `awg1` needs `awg_jc=6` and no fixed `listen_port` on AmneziaWG 3.1; this is a working config quirk, not a failure.
