@@ -77,16 +77,18 @@ The detailed procedure and recovery notes are also stored with the staging artif
 
 ### Flow offloading
 
-- On 25.12.7 with kernel `6.12.122`, `fw4` flow offloading stalls forwarded TCP downloads from some Cloudflare addresses used by `cloud.stencil.so` and `cdn.stencil.so` after roughly 20 KB. Router-local requests and VPN-routed traffic are unaffected.
-- `nfqws2-keenetic` is not the cause: stopping it while flow offloading was enabled did not change the stall. Disabling both software and hardware flow offloading fixed it immediately; the full 177 KB JS asset downloads in about 0.05 s.
-- Keep these disabled in `/etc/config/firewall`:
+- Flow offloading must stay disabled while `nfqws2-keenetic` handles DPI bypass. `fw4` offloads a connection into the flowtable before all packets covered by nfqws2 `connbytes` windows have passed through NFQUEUE, so the rest of the flow bypasses nfqws2. This is the OpenWrt/nfqws2 interaction described in nfqws2-keenetic PR #164.
+- Control test for `cloud.stencil.so`:
+  - flow offload off, nfqws2 stopped: request times out completely;
+  - flow offload off, nfqws2 running: HTTP 200, full JS asset `177695` bytes in about 0.05 s;
+  - flow offload on, nfqws2 running: stalls after about 20 KB of the JS asset.
+- `cloud.stencil.so` is blocked without the nfqws2 desync path; it is not a Cloudflare routing failure. With flow offloading off it works directly without a `vpn` rule.
+- nfqws2-keenetic 1.6.5 does not include the delayed offload control from PR #164. Keep these disabled in `/etc/config/firewall`:
 
 ```text
 firewall.@defaults[0].flow_offloading='0'
 firewall.@defaults[0].flow_offloading_hw='0'
 ```
-
-- `cloud.stencil.so` then resolves to its real Cloudflare address and works directly without a `vpn` rule.
 
 ### User shell and SSH
 
