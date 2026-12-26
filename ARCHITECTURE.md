@@ -120,6 +120,7 @@ vmess nodes are unaffected.
 - `proxy-ctl.sh` is the admin helper for status, health checks, restarts and rule refreshes.
 - `fetch-murmur.sh` downloads the release binary, compresses it for flash and prints the checksum.
 - `REFERENCE_MAP.md` maps repository files to router paths and lists external sources.
+- `OPENWRT_UPGRADE.md` records the current OpenWrt 25.12.7 U-Boot mod layout, upgrade pitfalls and router findings.
 
 ## Operational Notes
 

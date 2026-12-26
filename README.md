@@ -41,9 +41,10 @@ The rule lists are deliberately kept in tmpfs: they are refetched weekly and wou
 otherwise cost a flash erase cycle every time. The binary lives on flash like any
 other package because it has to exist before the network is up.
 
-The overlay is a 37 MB UBI volume, so the binary is built without
-`extra-protocols` (see `MURMUR_INSTALL.md`). That drops the hysteria2, anytls and
-tuic outbounds; vless, ss and vmess are unaffected.
+The current router runs the U-Boot mod layout with an 84.9 MB overlay. The binary
+is still built without `extra-protocols` (see `MURMUR_INSTALL.md`), which drops the
+hysteria2, anytls and tuic outbounds; vless, ss and vmess are unaffected. See
+`OPENWRT_UPGRADE.md` for the layout, upgrade and recovery notes.
 
 #### proxy-ctl
 
@@ -65,10 +66,9 @@ sh -c '(crontab -l 2>/dev/null; echo "0 6 * * 0 /etc/init.d/pbr start") | cronta
 
 #### firmware upgrades
 
-The proxy files are listed in `/etc/sysupgrade.conf`, so a firmware upgrade keeps
-the configuration. The binary is not in the backup list: 7.6 MB of compressed
-binary does not fit into the upgrade image, and the init script can fetch it
-from the cache host instead.
+The proxy files, including `/usr/bin/murmur`, are listed in `/etc/sysupgrade.conf`,
+so a firmware upgrade keeps the configuration and the binary. See
+`OPENWRT_UPGRADE.md` for the current OpenWrt 25.12.7 U-Boot mod upgrade notes.
 
 #### block ipv6 youtube
 

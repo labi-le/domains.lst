@@ -34,7 +34,8 @@ directory.
 
 ## The Build
 
-The binary must fit in a 37 MB overlay, so it is built without `extra-protocols`:
+The binary must fit in the overlay (37 MB on the old stock layout, 84.9 MB on the
+current U-Boot mod layout), so it is built without `extra-protocols`:
 
 ```sh
 nix develop .#aarch64-musl --command bash -c '
@@ -212,9 +213,9 @@ Expected current routing behavior:
 
 ## Firmware Upgrades
 
-The configuration is listed in `/etc/sysupgrade.conf`, so a firmware upgrade keeps
-it. The compressed binary is deliberately not in the list: 7.6 MB does not fit into
-an upgrade image, and the init script can fetch it from the cache host instead.
+The configuration and `/usr/bin/murmur` are listed in `/etc/sysupgrade.conf`, so a
+firmware upgrade keeps them. See `OPENWRT_UPGRADE.md` for the OpenWrt 25.12.7
+U-Boot mod layout and upgrade procedure.
 
 ```sh
 ssh router 'cat /etc/sysupgrade.conf'
