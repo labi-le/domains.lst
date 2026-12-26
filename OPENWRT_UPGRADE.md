@@ -77,18 +77,16 @@ The detailed procedure and recovery notes are also stored with the staging artif
 
 ### Flow offloading
 
-- Flow offloading must stay disabled while `nfqws2-keenetic` handles DPI bypass. `fw4` offloads a connection into the flowtable before all packets covered by nfqws2 `connbytes` windows have passed through NFQUEUE, so the rest of the flow bypasses nfqws2. This is the OpenWrt/nfqws2 interaction described in nfqws2-keenetic PR #164.
-- Control test for `cloud.stencil.so`:
+- `cloud.stencil.so` is blocked without the `nfqws2` desync path; it is not a Cloudflare routing failure. With working nfqws2 it works directly without a `vpn` rule.
+- `fw4` must not offload a flow into the flowtable before nfqws2's `connbytes` windows finish, otherwise the flow bypasses NFQUEUE and stalls after about 20 KB. The control test:
   - flow offload off, nfqws2 stopped: request times out completely;
   - flow offload off, nfqws2 running: HTTP 200, full JS asset `177695` bytes in about 0.05 s;
-  - flow offload on, nfqws2 running: stalls after about 20 KB of the JS asset.
-- `cloud.stencil.so` is blocked without the nfqws2 desync path; it is not a Cloudflare routing failure. With flow offloading off it works directly without a `vpn` rule.
-- nfqws2-keenetic 1.6.5 does not include the delayed offload control from PR #164. Keep these disabled in `/etc/config/firewall`:
-
-```text
-firewall.@defaults[0].flow_offloading='0'
-firewall.@defaults[0].flow_offloading_hw='0'
-```
+  - flow offload on without the delayed rule, nfqws2 running: stalls after about 20 KB.
+- The router uses the same fix idea as `StressOzz/Zapret-Manager`: patch `/usr/share/firewall4/templates/ruleset.uc` to delay offload until enough packets have passed:
+  `meta l4proto { tcp, udp } ct original packets ge 128 flow offload @ft;`
+  The threshold is 128 because this router's nfqws2 rules process up to 64 original TCP packets and 15 reply packets. Zapret-Manager uses 30 for its own packet window.
+- With the delayed rule, `firewall.@defaults[0].flow_offloading='1'` and `firewall.@defaults[0].flow_offloading_hw='1'` work with nfqws2; stencil JS returns 200 and `177695` bytes after reboot, and 2 MB from Cloudflare downloads in about 0.1 s.
+- `/usr/share/firewall4/.../ruleset.uc` belongs to the firewall4 package and can be replaced by a sysupgrade or firewall4 update. Reapply with `flow-offload-fix.sh`, or fall back to `flow_offloading='0'` and `flow_offloading_hw='0'`.
 
 ### User shell and SSH
 
