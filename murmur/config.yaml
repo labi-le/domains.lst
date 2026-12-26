@@ -36,6 +36,8 @@ dns:
   fake-ip-filter:
     - DOMAIN-SUFFIX,lan,real-ip
     - DOMAIN-SUFFIX,local,real-ip
+    # ru.byesu.com is served by the non-throttled direct host; apex byesu.com stays in vpn.
+    - DOMAIN,ru.byesu.com,real-ip
     - RULE-SET,realip,real-ip
     - RULE-SET,vpn,fake-ip
     - RULE-SET,telegram,fake-ip
@@ -152,6 +154,8 @@ rule-providers:
     format: text
 
 rules:
+  # Keep ru.byesu.com out of the vpn wildcard; it resolves to the working direct host.
+  - DOMAIN,ru.byesu.com,DIRECT
   - RULE-SET,vpn,VPN
   - RULE-SET,telegram,VPN
   - RULE-SET,telegram_ip,VPN,no-resolve
