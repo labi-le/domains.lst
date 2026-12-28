@@ -24,8 +24,8 @@ from `/root/ytsteer.state`:
 | Profile | Formerly bad edges | Good edges | Video URL on bad edge |
 | --- | ---: | ---: | ---: |
 | production `hostfakesplit:host=www.google.com:ip_id=zero:tcp_ack=-66000:tcp_ts=-600000:tcp_ts_up:tcp_md5` | 0/16 | 8/8 | 0/4 |
-| `hostfakesplit` without `tcp_md5` | 0/10 | - | - |
-| `hostfakesplit` trimmed to `ip_id=zero:tcp_ts=-600000:tcp_ts_up` | not useful | 10/10 | - |
+| `hostfakesplit` without `tcp_md5` | - | 0/10 (302 responses) | - |
+| `hostfakesplit` trimmed to `ip_id=zero:tcp_ts=-600000:tcp_ts_up` | 0/6 | 10/10 | - |
 | blockcheckw `wssize` candidate | 0/6 | 0/10 | - |
 | generic `fake` + `multisplit` | 0/6 | - | - |
 | Flowseal ALT5 `syndata` + `multidisorder_legacy:pos=midsld` | 16/16 | 8/8 | 4/4 |
@@ -48,9 +48,13 @@ addresses.
    --lua-desync=syndata --lua-desync=multidisorder_legacy:pos=midsld
    ```
 
-2. Keep `ytsteer` source-port steering in place. The profile change does not
-   replace steering: measurements used valid `bit2` source ports, and the NAT
-   rules still select the class-specific port chunks.
+2. Keep `ytsteer` running for now, but source-port steering is no longer the
+   load-bearing bypass for `googlevideo`: the clean ALT5 measurement succeeded
+   with arbitrary ephemeral source ports and with both `bit2` classes, so ALT5
+   itself passes the DPI check that steering was compensating for. `ytsteer`
+   remains useful for its other roles: YouTube frontend pinning and rotation,
+   QUIC/UDP-443 rejection that forces TCP fallback, and the classification
+   fallback if ALT5 stops bypassing the source-port check.
 3. Flush `ytbad` after the profile change and let `ytsteer` reclassify the
    previously rejected addresses. With ALT5 they classify normally.
 4. Keep the pre-change router config backup for rollback at
@@ -76,6 +80,9 @@ addresses.
   `www.youtube.com` returns `200`.
 - `ytbad` is empty after reclassification; `ytsteer` now has classified entries
   in `ytp0` and `ytp1`, and both `nfqws2-keenetic` and `ytsteer` are running.
+  The steering SNAT is now a compatibility fallback rather than a requirement
+  for ALT5; removing it would also remove the frontend pin and QUIC reject unless
+  those are moved elsewhere first.
 - This profile is a behavioral choice tied to current DPI behavior. Recheck it
   with live range requests if `googlevideo` failures return; keep the rollback
   backup until the strategy is confirmed over a longer period.
