@@ -5,8 +5,19 @@ description: Use when a domain must be excluded from zapret's DPI desync, or whe
 
 # Zapret Exclude Entry
 
-`zapret-hosts-user-exclude.txt` on the router holds the names zapret must **not**
-desync. An entry is wrong in either direction and both failures are silent:
+The router currently runs zapret2 (`nfqws2-keenetic`) with config
+`/etc/nfqws2/nfqws2.conf`. Its exclude list is
+`/etc/nfqws2/lists/exclude.list`, passed to nfqws2 as
+`--hostlist-exclude=/etc/nfqws2/lists/exclude.list`.
+
+The old zapret v1 install (`/opt/zapret`, `/opt/zapret/ipset/zapret-hosts-user-exclude.txt`,
+`/etc/init.d/zapret`) is retired and `/opt` does not exist on the current
+OpenWrt 25.12.7 router. The repo's `zapret-exclude-ensure.sh` still points at those
+old paths, so it is not applicable to the current router as written; do not run
+it expecting an effect. `zapret-exclude-ensure.lst` remains the tracked record of
+exclusions and should stay in sync with the router list.
+
+An entry is wrong in either direction and both failures are silent:
 
 - A name that is in the list but needs the bypass: TLS handshake hangs to
   timeout, because the ISP's SNI filter has nothing to fight.
@@ -49,7 +60,7 @@ The Alipay measurement in `dpi-bypass.md` is the worked example of all four.
 
 ## Edit the entry
 
-Entries live in `zapret-exclude-ensure.lst`, one per line:
+Entries in `zapret-exclude-ensure.lst` stay one per line as the record:
 
 - `+name` keep present and active in the router's list.
 - `-name` comment out an active line (`cloudfront.net` is the current one, so
@@ -58,46 +69,31 @@ Entries live in `zapret-exclude-ensure.lst`, one per line:
 ```sh
 cd ~/PhpstormProjects/domains.lst
 printf '+%s\n' 'example.com' >> zapret-exclude-ensure.lst
-git commit -am 'zapret: skip desync for example.com'
-git push
 ```
 
-Check for an existing entry before adding: the shipped list already carries
-names such as `stepfun.ai`, and a duplicate in the ensure list is a no-op that
-reads like a fix.
+Commit and push the change. Check for an existing entry before adding: the
+shipped list already carries names such as `stepfun.ai`, and a duplicate in the
+ensure list is a no-op that reads like a fix.
 
 ## Apply
 
-```sh
-ssh router '/opt/zapret/exclude-ensure.sh'
-```
+On the current router the exclude list is `/etc/nfqws2/lists/exclude.list`.
+There is no working on-router ensure script yet; either update
+`zapret-exclude-ensure.sh` for the nfqws2 paths or apply the entry manually over
+SSH, keeping the repo list in sync:
 
-The script downloads the list from
-`raw.githubusercontent.com/labi-le/domains.lst/refs/heads/main/zapret-exclude-ensure.lst`,
-edits `/opt/zapret/ipset/zapret-hosts-user-exclude.txt` only where it is out of
-line, and restarts zapret only when something changed. It is idempotent: a
-second run prints nothing.
+- add a bare domain line for `+name`;
+- comment out the line for `-name`;
+- reload/restart `/etc/init.d/nfqws2-keenetic` after the edit.
 
-There is no cron entry, so a change reaches the router only when the script is
-run. A failed download is fatal: three retries, then exit 1 with the list left
-untouched, because an ensure running on an empty list would delete the entries
-it protects. `REPO_URL` overrides the source.
-
-## Never do this
-
-- Do not hand-edit `/opt/zapret/ipset/zapret-hosts-user-exclude.txt` as the fix.
-  The zapret LuCI app rewrites the ipset files from its own copy on Save, which
-  silently drops hand edits, and the repo copy then drifts from the live one.
-  If a one-off manual edit is unavoidable, mirror it into
-  `zapret-exclude-ensure.lst` and push in the same change.
-- Do not edit the repo file without pushing, then run the script: it fetches the
-  published URL, so the local commit alone changes nothing.
+Do not hand-edit `/opt/zapret/ipset/zapret-hosts-user-exclude.txt`: that v1 path
+does not exist on the current router.
 
 ## Verify
 
 ```sh
-ssh router '/opt/zapret/exclude-ensure.sh'      # prints what it changed
-ssh router 'logread | grep zapret | tail'       # exclude hostlist verdict
+ssh router 'grep -n "example" /etc/nfqws2/lists/exclude.list'
+ssh router 'logread | grep -i nfqws2 | tail'
 ```
 
 Then re-run the three probes above from a client behind the router. The router's

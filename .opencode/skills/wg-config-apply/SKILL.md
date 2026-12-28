@@ -10,6 +10,12 @@ Use this skill when a WireGuard-family client configuration has to reach an
 by AmneziaWG, AyuGram Desktop, or a WARP provider; the destination is
 `/etc/config/network` on the router.
 
+Current router state (2026-12-29): no `awg*` interfaces are configured.
+`/etc/config/network` has no AmneziaWG sections, `awg show` is empty, and
+murmur's outbound paths are `WARP-DE` MASQUE and the `stable` subscription. The
+AmneziaWG packages remain installed; these scripts are retained for when a
+tunnel is needed and create the interface only when you apply a config.
+
 ## The two scripts
 
 | file | role |
@@ -53,16 +59,16 @@ These are required, not oversights. Do not "fix" them.
 
 - **`DNS = ...` is discarded.** On a client that line picks a resolver. On the
   router it would outrank the deliberately split DNS (stubby on
-  `127.0.0.1:5453`, the LAN resolver on `192.168.1.2#5353`, and mihomo on
-  `127.0.0.1:12344`) documented in `AGENTS.md`.
+  `127.0.0.1:5453`, the LAN resolver on `192.168.1.2#5353`, and murmur on
+  `127.0.0.1:12344`) documented in `ARCHITECTURE.md`.
 - **`defaultroute` stays `0`.** The configs carry `AllowedIPs = 0.0.0.0/0, ::/0`.
   If that were allowed to install routes it would hijack the router's default
   route and take the whole LAN down. Verify `default via ... dev wan` is still
   present after an apply.
 - **The peer section is anonymous**, created with `uci add` and addressed as
-  `network.@amneziawg_<iface>[0]`, because that is the shape `awg0` and `awg2`
-  already use in `/etc/config/network`. A named peer section would leave two
-  different shapes in one file.
+  `network.@amneziawg_<iface>[0]`, because that is the shape the scripts use
+  consistently. The router currently has no `awg*` interfaces configured;
+  applying a config creates the first one.
 
 ## Guards
 

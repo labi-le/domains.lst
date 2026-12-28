@@ -1,12 +1,13 @@
 # Router firmware and upgrade notes
 
-Current primary router state as of 2026-12-26:
+Current primary router state as of 2026-12-29:
 
 - Xiaomi Redmi AX6000, MT7986A, 128 MiB SPI NAND.
 - OpenWrt 25.12.7 `r33553-be3d18fc70`, kernel `6.12.122`.
 - U-Boot mod layout, one UBI partition at `mtd5` (`0x07a80000`, 122.5 MiB).
-- Overlay is `/dev/ubi0_4`: 84.9 MiB total, about 44.6 MiB used, about 35.9 MiB free.
+- Overlay is `/dev/ubi0_4`: 84.9 MiB total, 48.8 MiB used, 31.7 MiB free.
 - Previous stock layout on 24.10.4 had a 37.1 MiB overlay, 21.4 MiB used, 13.7 MiB free.
+- Routing: no `awg*` interfaces are configured; `/etc/config/network` has no AmneziaWG sections and `awg show` is empty. The AmneziaWG packages remain installed but unused. `/usr/bin/murmur` is `murmur 1.10.0` (26.3 MB, `Protocol set: full`); active routing is `WARP-DE` MASQUE via `VPN-DE`, `VPN-ALL-AUTO` over `stable`, and the `PC-192.168.1.3` group fed by the `pc_warp` chain in `/etc/nftables.d/80-pc-warp.nft`.
 
 ## Layout
 
@@ -41,13 +42,17 @@ The detailed procedure and recovery notes are also stored with the staging artif
 - The stock 25.12.7 image has ordinary `dnsmasq` without `nftset`. The router uses `dnsmasq-full` 2.93: preserve `/etc/config/dhcp`, run `apk del dnsmasq`, install `dnsmasq-full`, then restore the saved `dhcp` config.
 - Offline installation uses:
   `apk --allow-untrusted --no-network --force-non-repository add ...`
-- The offline pool has 166 packages. Custom packages are AmneziaWG 3.1 (`kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`), `nfqws2-keenetic` 1.6.5 and `ytsteer` 0.1.1-r1.
+- The offline pool has 166 packages. Custom packages are AmneziaWG 3.1 (`kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`), `nfqws2-keenetic` 1.6.5 and `ytsteer` 0.1.1-r1. The pool describes the 2026-12-26 upgrade; the AmneziaWG packages are still installed on 2026-12-29, but no `awg` interfaces are configured.
 - `amneziawg-tools` depends on `ip`; `ip-tiny` must be in the pool. `ip-full` satisfies the same dependency but conflicts with `ip-tiny`.
 - `/etc/dnsmasq.conf` is not covered by sysupgrade keep files. Restore it separately; it must contain `filter-rr=HTTPS` and the two ytsteer `nftset=` lines.
 - `kmod-nft-tproxy` is absent from the stock 25.12.7 image. On first boot `fw4` cannot load `/etc/nftables.d/99-tproxy.nft` until the package pool is installed. Run `/etc/init.d/firewall restart` after installing the pool.
-- Netifd only loads `proto_amneziawg` at startup. `ifup awg1` or `ifup awg2` immediately after package installation fails with no device; enable services and reboot, then check interfaces.
+- Netifd only loads `proto_amneziawg` at startup. At upgrade time, `ifup awg1` or `ifup awg2` immediately after package installation failed with no device; enable services and reboot, then check interfaces. No `awg` interfaces are configured now.
 
-### AmneziaWG 3.1
+### AmneziaWG 3.1 (historical, upgrade-time state)
+
+These notes describe the 2026-12-26 upgrade. As of 2026-12-28 no `awg0`, `awg1` or
+`awg2` interface remains in `/etc/config/network`; `awg show` is empty. The
+AmneziaWG packages are still installed but unused.
 
 - Kernel `6.12.122` uses `kmod-amneziawg` 3.1.20261113.02 and `amneziawg-tools` 3.1.20260812-r1.
 - `awg2` works with its existing profile.
@@ -98,9 +103,9 @@ The detailed procedure and recovery notes are also stored with the staging artif
 
 ### Current services and checks
 
-Enabled services include `dnsmasq`, `firewall`, `murmur`, `pbr` (`S97`), `murmur` (`S98`), `ytsteer` (`S99`), `nfqws2-keenetic` (`S51`), `banip`, `stubby`, `watchcat`, `miniupnpd`, `sshd`, `dropbear`, `cron`, `uhttpd` and `wpad`.
+Enabled services include `dnsmasq`, `firewall`, `murmur` (`S98`), `pbr` (`S97`), `ytsteer` (`S99`), `nfqws2-keenetic` (`S51`), `banip`, `stubby`, `watchcat`, `miniupnpd`, `sshd`, `dropbear`, `cron`, `uhttpd` and `wpad`. The current root cron has one entry: `0 6 * * 0 /etc/init.d/pbr start`.
 
-Checks used after the upgrade:
+Checks used after the upgrade (2026-12-26, includes the then-existing awg interfaces):
 
 ```sh
 cat /etc/openwrt_release
@@ -114,6 +119,17 @@ dnsmasq --version
 /etc/init.d/nfqws2-keenetic status
 ytsteer status
 /etc/init.d/banip status
+```
+
+Current routing checks (2026-12-29):
+
+```sh
+/usr/bin/murmur -v
+uci show network | grep -i amneziawg || echo "no awg interfaces"
+awg show
+nft list chain inet fw4 pc_warp
+nft list chain inet fw4 prerouting_tproxy
+cat /etc/config/murmur
 ```
 
 Expected results include `table inet fw4`, `table inet ytsteer`, `table inet banIP`, `nftset` in the dnsmasq compile options, and `legacy` in `iptables --version`.
@@ -136,4 +152,6 @@ The router uses the `ytsteer` 0.1.1-r1 `.apk` built against the OpenWrt 25.12.7 
 ## Remaining known issues
 
 - `/etc/init.d/pbr status` prints its usage; use `pbr start` or inspect `/tmp/murmur.d/rules` and `nft` tables instead.
-- `awg1` needs `awg_jc=6` and no fixed `listen_port` on AmneziaWG 3.1; this is a working config quirk, not a failure.
+- `/etc/nftables.d/80-pc-warp.nft` (the `pc_warp` chain for `192.168.1.3`) is not tracked in this repository and not listed in `/etc/sysupgrade.conf`; a firmware upgrade drops it until it is restored manually or added to the keep list.
+- The tracked `murmur/config.yaml` and `murmur/config` still describe the earlier awg-based setup (`ifaces 'wan awg0 awg1'`); the router active config uses `ifaces 'wan'`, `WARP-DE`/`VPN-DE` and the `PC-192.168.1.3` group. Do not deploy the repo config over the router without reconciling that, and do not commit the router's MASQUE key material.
+- Historical (no longer applicable on 2026-12-29): `awg1` needed `awg_jc=6` and no fixed `listen_port` on AmneziaWG 3.1.

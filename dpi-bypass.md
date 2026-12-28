@@ -1,7 +1,10 @@
 # DPI bypass on the router
 
-The OpenWrt box at `192.168.1.1` runs zapret (`nfqws`) and mihomo. Neither is
-nix-managed; both are edited in place, so this file is the record.
+The OpenWrt box at `192.168.1.1` currently runs zapret2 (`nfqws2-keenetic`,
+binary `/usr/bin/nfqws2`, config `/etc/nfqws2`) and `murmur 1.10.0`. Earlier
+sections of this file record measurements made on the retired zapret v1
+(`nfqws` from `/opt/zapret`) and `mihomo` install; those historical paths are
+kept as written.
 
 zapret runs a single `nfqws` with six profiles, matched in order. The one that
 carries ordinary web traffic is
@@ -261,9 +264,10 @@ The failures are per connection, so retries hide them: 10 single requests
 completed 5 times, the same 10 with `curl --retry 3 --retry-all-errors`
 completed 9. That is the "works every other time" symptom.
 
-Routing `googlevideo` around the filter through `awg2` works but is slow: 5 of
-6 requests completed at 0.35 MB/s median, so the tunnel is not a substitute for
-video traffic.
+At the time of this measurement, routing `googlevideo` around the filter through
+`awg2` (an awg interface since removed) worked but was slow: 5 of 6 requests
+completed at 0.35 MB/s median, so the tunnel is not a substitute for video
+traffic.
 
 zapret2 v1.0.7 (2026-11-05) adds `!`-exclusions in hostlists and flowtable
 detection for hardware offload. No new desync functions, so an upgrade changes

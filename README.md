@@ -41,10 +41,12 @@ The rule lists are deliberately kept in tmpfs: they are refetched weekly and wou
 otherwise cost a flash erase cycle every time. The binary lives on flash like any
 other package because it has to exist before the network is up.
 
-The current router runs the U-Boot mod layout with an 84.9 MB overlay. The binary
-is still built without `extra-protocols` (see `MURMUR_INSTALL.md`), which drops the
-hysteria2, anytls and tuic outbounds; vless, ss and vmess are unaffected. See
-`OPENWRT_UPGRADE.md` for the layout, upgrade and recovery notes.
+The current router runs the U-Boot mod layout with an 84.9 MB overlay. `/usr/bin/murmur`
+is 26.3 MB and reports `murmur 1.10.0` with `Protocol set: full`
+(`with_low_memory`, `no_tailscale`, `no_zerotier`, `no_easytier`, `with_gvisor`);
+`masque` is available and used by `WARP-DE`. No `awg*` interfaces are configured;
+see `ARCHITECTURE.md` for the active routing and `OPENWRT_UPGRADE.md` for the
+layout, upgrade and recovery notes.
 
 #### proxy-ctl
 

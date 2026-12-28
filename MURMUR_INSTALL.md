@@ -34,22 +34,19 @@ directory.
 
 ## The Build
 
-The binary must fit in the overlay (37 MB on the old stock layout, 84.9 MB on the
-current U-Boot mod layout), so it is built without `extra-protocols`:
+The current `/usr/bin/murmur` is 26.3 MB and reports:
 
-```sh
-nix develop .#aarch64-musl --command bash -c '
-  cargo build --locked --profile compact -p murmur --bin murmur \
-    --no-default-features --features router-vvt \
-    --target aarch64-unknown-linux-musl'
+```
+murmur 1.10.0 linux aarch64
+Commit: 7d78b5c954ae
+Protocol set: full
+Use tags: with_low_memory, no_tailscale, no_zerotier, no_easytier, with_gvisor
 ```
 
-`router-vvt` is `with_low_memory`, `with_gvisor`, `no_easytier`, `no_tailscale`,
-`no_zerotier` and, crucially, no `extra-protocols`. Dropping that feature removes 15
-transport crates: hysteria (v1), tuic, mieru, openvpn, shadowquic, snell, ssr, sudoku,
-trusttunnel, kcptun, masque, simple-obfs and the quic and russh dependencies. Base
-`router-vvt` retains `vless`, `vmess`, `trojan`, `ss`, `hysteria2` and `anytls`, so
-every node published by `sub-preprocessor` loads without exclusion.
+`Protocol set: full` includes `masque`, which the router's `WARP-DE` proxy requires.
+Earlier notes describing a `router-vvt` build without `extra-protocols` no longer
+match the binary on the router. The overlay is 84.9 MiB with about 31.7 MiB free as
+of 2026-12-29; check `df -h /overlay` before replacing the binary.
 
 Installing it is then a plain file copy:
 
@@ -60,11 +57,16 @@ ssh router 'chmod 755 /usr/bin/murmur'
 
 ## Required Packages
 
+OpenWrt 25.12 uses `apk`; the packages required by the current configuration are:
+
 ```sh
-opkg install dnsmasq-full stubby ca-bundle curl amneziawg-tools kmod-amneziawg
+apk add dnsmasq-full stubby ca-bundle curl
 ```
 
-`xz` is not needed: the binary is a normal executable.
+The AmneziaWG packages (`kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`)
+remain installed from the 25.12.7 upgrade, but no `awg*` interfaces are configured on
+the router and they are not required for the current routing. `xz` is not needed: the
+binary is a normal executable.
 
 ## Deploy the Binary and Service
 
@@ -99,6 +101,12 @@ ssh router '/usr/bin/murmur -v'
 ```
 
 ## Deploy the Configuration
+
+The router's active `/etc/murmur/config.yaml` (2026-12-29) differs from the tracked
+repo snapshot: it uses `WARP-DE` (Cloudflare MASQUE) via the `VPN-DE` group, has no
+`awg` proxies, and includes MASQUE key material that is not stored in this repo. Do
+not overwrite the router config blindly; review or restore the active file from a
+backup first.
 
 ```sh
 wget https://raw.githubusercontent.com/labi-le/domains.lst/main/murmur/config.yaml -O /tmp/murmur.config.yaml &&
@@ -205,11 +213,12 @@ curl -vk https://chatgpt.com
 ssh router 'logread | grep murmur | grep -E "RuleSet\(vpn\)|RuleSet\(warp\)|using VPN|using WARP|using DIRECT"'
 ```
 
-Expected current routing behavior:
+Expected current routing behavior (2026-12-29, no `awg*` interfaces):
 
-- `vpn` domains -> `VPN` (`VPN-ALL-AUTO` primary, direct `awg2` fallback)
-- `warp` domains -> `WARP` (`WARP-AWG0`/`awg0` primary, `WARP-AWG1`/`awg1` then `VPN`)
-- Telegram -> `WARP` (`awg0`)
+- `vpn` domains -> `VPN` (`VPN-ALL-AUTO` over `stable`; probe `browser.yandex.ru`)
+- `warp` domains -> `WARP` (`WARP-DE` MASQUE via `VPN-DE`, then `VPN`)
+- Telegram -> `VPN` (`telegram` and `telegram_ip` rule sets)
+- host `192.168.1.3` -> `PC-192.168.1.3` select group (currently `WARP-DE`)
 
 ## Firmware Upgrades
 
