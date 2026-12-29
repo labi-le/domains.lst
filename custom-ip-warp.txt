@@ -1,6 +1,4 @@
-# Shaped on the direct WAN: Fastly anycast and GitHub's Fastly-backed /22
-# measure 0.14-0.64 MB/s direct and 20-38 MB/s through the WARP tunnel (then awg1). The TPROXY rule
-# matches iifname br-lan, so router-originated traffic (pbr's own refresh)
-# never takes this path.
-151.101.0.0/16
-185.199.108.0/22
+# Additional manual IPv4 ranges routed through WARP.
+# Removed 2026-12-29: direct WAN shaping is gone, so Fastly and GitHub CDN
+# traffic is faster direct (Fastly 46.5 MB/s direct vs 19-24.5 MB/s via WARP;
+# GitHub raw 9.3 MB/s direct vs 1.2-1.8 MB/s via WARP).
