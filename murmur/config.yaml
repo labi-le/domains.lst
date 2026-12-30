@@ -13,17 +13,22 @@ iptables:
   inbound-interface: br-lan
 
 proxies:
-  - name: WARP-AWG1
-    type: direct
+  - name: WARP-DE
+    type: masque
+    server: 162.159.198.2
+    port: 443
+    # WARP registration keys are not stored in this public repository.
+    # Copy the deployed private/public key pair from the router before deploying this snapshot.
+    private-key: "<warp-private-key>"
+    public-key: "<warp-public-key>"
+    ip: 172.16.0.2/32
+    mtu: 1500
     udp: true
-    interface-name: awg1
-
-  # Cloudflare WARP through a Finland relay: the only rung platform.claude.com answers 200
-  # for, against 403 over awg1, so it backs the subscription not the WARP group.
-  - name: WARP-AWG2
-    type: direct
-    udp: true
-    interface-name: awg2
+    ip-stack:
+      mode: mips
+    network: h2
+    dialer-proxy: VPN-DE
+    handshake-timeout: 30
 
 dns:
   enable: true
@@ -53,11 +58,9 @@ proxy-providers:
     url: "http://192.168.1.2:7008/stable.txt"
     path: ./providers/stable.yaml
     interval: 3600
-    # This build has no extra-protocols, so any type behind that feature cannot be
-    # dialled: ssr, hysteria, tuic, snell, mieru, shadowquic, wireguard, ssh, socks5,
-    # http, sudoku, masque, trusttunnel, openvpn, gost-relay.
-    # Base router-vvt includes vless, vmess, trojan, ss, hysteria2 and anytls, which
-    # cover 100% of the nodes published by sub-preprocessor.
+    # The router build supports the extra protocols, but the subscription is still
+    # restricted to the node types this router expects; WARP-DE is configured above
+    # explicitly rather than taken from provider MASQUE nodes.
     exclude-type: "ssr|hysteria|tuic|snell|mieru|shadowquic|wireguard|ssh|socks5|http|sudoku|masque|trusttunnel|openvpn|gost-relay"
     health-check:
       enable: true
@@ -71,18 +74,16 @@ proxy-groups:
   - name: WARP
     type: fallback
     proxies:
-      - WARP-AWG1
+      - WARP-DE
       - VPN
-    # Cloudflare is the one destination WARP still reaches when its egress is broken, so a
-    # cp.cloudflare.com probe reports healthy while nothing else passes. Probe off-net.
-    url: "http://captive.apple.com/"
-    interval: 300
-    # The default `lazy: true` stops re-probing one interval after the last dial, so a
-    # startup probe taken before the awg1 handshake would freeze a stale verdict.
+    # A broken WARP egress can still reach Cloudflare, so probe an unrelated site.
+    # `lazy: false` keeps an idle group re-probed; the timeout stays above the
+    # implicit 5000 ms because a WARP rung can answer late while still carrying
+    # traffic. Fallback ignores `tolerance`, and `max-failed-times` never fires for
+    # direct members.
+    url: "https://example.com/"
+    interval: 60
     lazy: false
-    # The timeout stays above the implicit 5000ms because a WARP rung can answer this
-    # probe late while still carrying traffic; fallback pays it only for a dead rung.
-    # Fallback ignores `tolerance`, and `max-failed-times` never fires for direct members.
     timeout: 12000
     expected-status: 200
 
@@ -90,21 +91,20 @@ proxy-groups:
     type: fallback
     proxies:
       - VPN-ALL-AUTO
-      - WARP-AWG2
-    url: "https://platform.claude.com/"
+    url: "http://cp.cloudflare.com/generate_204"
     interval: 60
     # Rung 1 is only demoted by a probe, and `lazy` would skip probes while `vpn` is idle,
     # leaving a stale verdict no traffic can correct.
     lazy: false
-    # "Subscription failed" here means no node answers 2xx/3xx from one vendor, so an
-    # Anthropic-side block on the provider's ranges moves every vpn domain onto awg2.
-    expected-status: 200-399
+    # Use a neutral 204 probe: an Anthropic-specific check can mark every provider
+    # node dead while ordinary VPN traffic still works.
+    expected-status: 204
 
   - name: VPN-ALL-AUTO
     type: url-test
     use:
       - stable
-    url: "https://browser.yandex.ru/generate_204"
+    url: "http://cp.cloudflare.com/generate_204"
     interval: 60
     timeout: 1000
     tolerance: 150
@@ -113,8 +113,33 @@ proxy-groups:
     max-failed-times: 1
     # An empty `stable` provider must not degrade to COMPATIBLE, a plain direct outbound with
     # no interface bind, which would egress vpn domains straight to the WAN. REJECT keeps the
-    # killswitch for the case where WARP-AWG2 is dead too.
+    # killswitch when no provider node is available.
     empty-fallback: REJECT
+
+  - name: VPN-DE
+    type: url-test
+    use:
+      - stable
+    # WARP-DE dials through a German provider node so Cloudflare tags the handshake
+    # with that region. The filter is node-name based; update it when `stable` rotates.
+    filter: "GEO:DE.*rkp-channel-715-017"
+    url: "https://browser.yandex.ru/generate_204"
+    interval: 60
+    timeout: 1000
+    tolerance: 150
+    lazy: false
+    expected-status: 204
+    max-failed-times: 1
+    empty-fallback: REJECT
+
+  - name: PC-192.168.1.3
+    type: select
+    proxies:
+      - PASS
+      - WARP
+      - DIRECT
+      - WARP-DE
+      - VPN
 
 rule-providers:
   realip:
@@ -154,6 +179,7 @@ rule-providers:
     format: text
 
 rules:
+  - SRC-IP-CIDR,192.168.1.3/32,PC-192.168.1.3
   # Keep ru.byesu.com out of the vpn wildcard; it resolves to the working direct host.
   - DOMAIN,ru.byesu.com,DIRECT
   - RULE-SET,vpn,VPN
