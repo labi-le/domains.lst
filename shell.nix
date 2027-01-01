@@ -28,8 +28,17 @@ pkgs.mkShellNoCC {
       murmur -t -d "$home_dir" -f "$config"
     }
 
+    murmur-config-has-real-keys() {
+      local config="''${1:-$murmur_config_default}"
+      ! grep -q '<warp-private-key>' "$config" && ! grep -q '<warp-public-key>' "$config"
+    }
+
     murmur-deploy-config() {
       local target="''${1:-router:/etc/murmur/config.yaml}"
+      if ! murmur-config-has-real-keys "$murmur_config_default"; then
+        echo "refusing to deploy $murmur_config_default: WARP MASQUE keys are placeholders" >&2
+        return 1
+      fi
       murmur-yaml-check "$murmur_config_default" && \
         scp "$murmur_config_default" "$target"
     }
@@ -46,6 +55,10 @@ pkgs.mkShellNoCC {
     # Syncs the repository files to the router and restarts the proxy.
     murmur-deploy() {
       local host="''${1:-router}"
+      if ! murmur-config-has-real-keys murmur/config.yaml; then
+        echo "refusing to deploy: murmur/config.yaml still has WARP MASQUE key placeholders" >&2
+        return 1
+      fi
       scp murmur/init.d "$host":/etc/init.d/murmur
       scp murmur/config "$host":/etc/config/murmur
       scp murmur/config.yaml "$host":/etc/murmur/config.yaml

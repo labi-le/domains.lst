@@ -44,9 +44,13 @@ other package because it has to exist before the network is up.
 The current router runs the U-Boot mod layout with an 84.9 MB overlay. `/usr/bin/murmur`
 is 26.3 MB and reports `murmur 1.10.0` with `Protocol set: full`
 (`with_low_memory`, `no_tailscale`, `no_zerotier`, `no_easytier`, `with_gvisor`);
-`masque` is available and used by `WARP-DE`. No `awg*` interfaces are configured;
-see `ARCHITECTURE.md` for the active routing and `OPENWRT_UPGRADE.md` for the
-layout, upgrade and recovery notes.
+`masque` is available and used by `WARP-FOREIGN`. `WARP-FOREIGN` uses pooled
+HTTP/3 L4 connections for TCP and CONNECT-IP for UDP, with the QUIC handshake
+passing through the `psiphon-proxy` helper at `192.168.1.2:1081`
+(`socks5h://FI@192.168.1.2:1081`). Payload goes direct after migration while the
+exit stays `FI`. The helper repo is `https://github.com/labi-le/psiphon-proxy`.
+No `awg*` interfaces are configured; see `ARCHITECTURE.md` for the active routing
+and `OPENWRT_UPGRADE.md` for the layout, upgrade and recovery notes.
 
 #### proxy-ctl
 
@@ -71,6 +75,8 @@ sh -c '(crontab -l 2>/dev/null; echo "0 6 * * 0 /etc/init.d/pbr start") | cronta
 The proxy files, including `/usr/bin/murmur`, are listed in `/etc/sysupgrade.conf`,
 so a firmware upgrade keeps the configuration and the binary. See
 `OPENWRT_UPGRADE.md` for the current OpenWrt 25.12.7 U-Boot mod upgrade notes.
+`murmur/config.yaml` in git keeps `<warp-private-key>` / `<warp-public-key>`
+placeholders; restore the live WARP key pair before reinstalling from the repo.
 
 #### block ipv6 youtube
 

@@ -42,34 +42,33 @@ but are unused.
 
 The outbound paths are murmur's own proxies:
 
-- `WARP-DE`: a Cloudflare MASQUE proxy (`162.159.198.2:443`) whose `dialer-proxy` is the `VPN-DE` group.
-- `VPN-DE`: a `url-test` group over the `stable` proxy-provider, filtered to `GEO:DE.*bunker-k0ta-13-2`.
+- `WARP-FOREIGN`: a Cloudflare MASQUE proxy (`162.159.198.2:443`) with `network: h3-l4proxy`, `udp: true`, `initial-mtu: 1400`, automatic `mtu`, `l4-connections: 8`, `congestion-controller: cubic` and `handshake-via: socks5h://FI@192.168.1.2:1081`. The helper carries only the QUIC handshake and migration; TCP uses pooled HTTP/3 L4 streams, UDP/QUIC uses the CONNECT-IP TUN fallback, and payload goes direct with the Finland exit after migration.
+- `psiphon-proxy` helper: `psiphon-gateway` on the LAN host at `192.168.1.2:1081` selects the region from the SOCKS5 username, caches the Psiphon `AvailableEgressRegions` list, and keeps at most four per-region processes with LRU eviction. It is needed for handshakes and reconnects only.
 - `VPN-ALL-AUTO`: a `url-test` group over the `stable` proxy-provider.
-- `DIRECT`: the raw WAN.
+- `DIRECT` and `PASS`: raw WAN and bypass.
 
 ## Routing
 
 ### Host 192.168.1.3
 
-- The first rule, `SRC-IP-CIDR,192.168.1.3/32,PC-192.168.1.3`, sends this host's traffic to the `PC-192.168.1.3` `select` group.
-- The group options are `PASS`, `DIRECT`, `WARP-DE` and `VPN`; the selection observed in the logs on 2026-12-29 was `WARP-DE`.
+- The managed rule `SRC-IP-CIDR,192.168.1.3/32,PC` sends this host's traffic to the `PC` `select` group.
+- The group options are `PASS`, `WARP`, `DIRECT`, `WARP-FOREIGN` and `VPN`; `NOTEBOOK` has the same options. `/usr/bin/pc-warp-follow` rewrites the managed rule and toggles the selector.
 - Because the `pc_warp` chain force-TPROXIES every external TCP/UDP flow from the host, all of this traffic enters murmur even when the group selection is `DIRECT` or `PASS`.
 
 ### VPN Path
 
 - `RULE-SET,vpn` routes to `VPN`.
-- `VPN` is a `fallback` group whose only rung is `VPN-ALL-AUTO`. Its probe is `https://platform.claude.com/` every 60 s with `expected-status: 200-399` and `lazy: false`.
-- `VPN-ALL-AUTO` is a `url-test` group over proxy-provider `stable`. It probes `https://browser.yandex.ru/generate_204` every 60 s (`timeout: 1000`, `tolerance: 150`, `expected-status: 204`, `max-failed-times: 1`, `lazy: false`).
+- `VPN` is a `fallback` group whose only rung is `VPN-ALL-AUTO`. Both probes use `http://cp.cloudflare.com/generate_204` every 60 s with `expected-status: 204` and `lazy: false`; a vendor-specific probe could mark every provider node dead while ordinary traffic still worked.
+- `VPN-ALL-AUTO` is a `url-test` group over proxy-provider `stable` (`timeout: 1000`, `tolerance: 150`, `max-failed-times: 1`, `lazy: false`).
 - The `stable` provider is a pre-filtered list served by the sub-preprocessor on the LAN host (`http://192.168.1.2:7008/stable.txt`). Its own health check probes `http://cp.cloudflare.com/generate_204` every 60 s with `expected-status: 204`. `exclude-type` drops subscription node types the router does not want to dial, including `masque`.
 - An empty `stable` provider must not degrade to `COMPATIBLE`, which would egress the VPN domains straight to the WAN, so `empty-fallback` is `REJECT`.
 
 ### WARP Path
 
 - `RULE-SET,warp` routes to `WARP`.
-- `WARP` is a `fallback` group over `WARP-DE` and then `VPN`.
-- `WARP-DE` is a Cloudflare MASQUE proxy whose `dialer-proxy` is `VPN-DE`. `VPN-DE` is a `url-test` group over the `stable` provider filtered to `GEO:DE.*bunker-k0ta-13-2`; only those Frankfurt nodes establish the MASQUE handshake reliably. `VPN-DE` also has `empty-fallback: REJECT`; if it has no node, `WARP-DE` cannot dial and `WARP` falls through to `VPN`.
-- The `WARP` probe is `http://captive.apple.com/`, off-net on purpose: Cloudflare is the one destination WARP still reaches when its egress is broken, so a Cloudflare probe reports healthy while nothing else passes.
-- The timeout is 12000 ms because a WARP rung can answer this probe late while still carrying traffic; fallback pays it only for a dead rung. `lazy: false` is set so an idle group is still re-probed.
+- `WARP` is a `fallback` group over `VPN` only. Its probe is `https://example.com/` with `timeout: 12000`, `expected-status: 200` and `lazy: false`.
+- `WARP-FOREIGN` is a separate MASQUE proxy in the `PC` and `NOTEBOOK` selectors. It runs the hybrid path: pooled HTTP/3 L4 streams for TCP and a CONNECT-IP TUN stack for UDP/QUIC. The handshake goes through `psiphon-proxy` with explicit Finland region `socks5h://FI@192.168.1.2:1081`; payload goes direct after QUIC migration and keeps `loc=FI`.
+- The helper gateway at `192.168.1.2:1081` caches `AvailableEgressRegions` and evicts the least recently used region process above four active processes. Current available regions include `FI`, `LT`, `PL`, `DE` and other European/US codes; `EE`, `LV` and CIS codes are absent and fail fast once the list is cached.
 
 ### Telegram
 
@@ -105,8 +104,8 @@ every week costs erase cycles for no benefit. They live in tmpfs and are refetch
 The binary has to be present before the network is up, so it lives on flash like any
 other package. The current router binary is `murmur 1.10.0`, 26.3 MB, reporting
 `Protocol set: full` with tags `with_low_memory`, `no_tailscale`, `no_zerotier`,
-`no_easytier` and `with_gvisor`. It supports `masque`, which `WARP-DE` requires.
-The overlay is 84.9 MiB with about 31.7 MiB free as of 2026-12-29.
+`no_easytier` and `with_gvisor`. It supports `masque`, which `WARP-FOREIGN` requires.
+The overlay is 84.9 MiB.
 
 ## Static Vs Runtime
 
@@ -130,12 +129,14 @@ The overlay is 84.9 MiB with about 31.7 MiB free as of 2026-12-29.
 
 ## Important Files In This Repository
 
-- `murmur/config.yaml` contains the murmur static config snapshot. The active router config on 2026-12-29 uses `WARP-DE` (MASQUE key material not stored in this repo), `VPN-DE`, and the `PC-192.168.1.3` group; the tracked snapshot still carries the earlier `awg`-based version, so review before deploying it.
+- `murmur/config.yaml` contains the sanitized current murmur static config (`WARP-FOREIGN`, `PC`/`NOTEBOOK` selectors, `VPN`/`WARP` groups). WARP MASQUE keys are placeholders; live keys stay on the router.
+- `murmur/README.md` records the active router routing snapshot and helper details.
 - `murmur/init.d` contains the procd init script for `murmur`.
-- `murmur/config` contains the UCI service configuration for `murmur`; the router currently sets `ifaces 'wan'`.
+- `murmur/config` contains the UCI service configuration for `murmur`; the router sets `ifaces 'wan'`.
+- `psiphon-proxy` is a separate LAN repository (`https://github.com/labi-le/psiphon-proxy`) providing the SOCKS5 helper at `192.168.1.2:1081`.
 - `pbr` regenerates the rule files under `/tmp/murmur.d/rules`, rewrites `/etc/nftables.d/99-tproxy.nft` for the current fake-IP subnet, and refreshes the TPROXY IP set.
 - `proxy-ctl.sh` is the admin helper for status, health checks, restarts and rule refreshes.
-- `fetch-murmur.sh` downloads the release binary, compresses it for flash and prints the checksum.
+- `fetch-murmur.sh` downloads the compact ARM64 nightly release asset from `Prerelease-Alpha` and prints the checksum.
 - `REFERENCE_MAP.md` maps repository files to router paths and lists external sources.
 - `OPENWRT_UPGRADE.md` records the current OpenWrt 25.12.7 U-Boot mod layout, upgrade pitfalls and router findings.
 

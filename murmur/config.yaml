@@ -13,22 +13,25 @@ iptables:
   inbound-interface: br-lan
 
 proxies:
-  - name: WARP-DE
+  - name: WARP-FOREIGN
     type: masque
     server: 162.159.198.2
     port: 443
-    # WARP registration keys are not stored in this public repository.
-    # Copy the deployed private/public key pair from the router before deploying this snapshot.
+    # WARP MASQUE registration keys are not stored in this public repository.
+    # Copy the live private/public key pair from the router before deploying.
     private-key: "<warp-private-key>"
     public-key: "<warp-public-key>"
     ip: 172.16.0.2/32
-    mtu: 1500
     udp: true
     ip-stack:
       mode: mips
-    network: h2
-    dialer-proxy: VPN-DE
-    handshake-timeout: 30
+    network: h3-l4proxy
+    initial-mtu: 1400
+    handshake-via: "socks5h://FI@192.168.1.2:1081"
+    handshake-timeout: 60
+    l4-connections: 8
+    congestion-controller: cubic
+
 
 dns:
   enable: true
@@ -58,9 +61,6 @@ proxy-providers:
     url: "http://192.168.1.2:7008/stable.txt"
     path: ./providers/stable.yaml
     interval: 3600
-    # The router build supports the extra protocols, but the subscription is still
-    # restricted to the node types this router expects; WARP-DE is configured above
-    # explicitly rather than taken from provider MASQUE nodes.
     exclude-type: "ssr|hysteria|tuic|snell|mieru|shadowquic|wireguard|ssh|socks5|http|sudoku|masque|trusttunnel|openvpn|gost-relay"
     health-check:
       enable: true
@@ -74,16 +74,17 @@ proxy-groups:
   - name: WARP
     type: fallback
     proxies:
-      - WARP-DE
       - VPN
-    # A broken WARP egress can still reach Cloudflare, so probe an unrelated site.
-    # `lazy: false` keeps an idle group re-probed; the timeout stays above the
-    # implicit 5000 ms because a WARP rung can answer late while still carrying
-    # traffic. Fallback ignores `tolerance`, and `max-failed-times` never fires for
-    # direct members.
+    # Cloudflare is the one destination WARP still reaches when its egress is broken, so a
+    # cp.cloudflare.com probe reports healthy while nothing else passes. Probe off-net.
     url: "https://example.com/"
     interval: 60
+    # The default `lazy: true` stops re-probing one interval after the last dial, so a
+    # startup probe taken before the WARP rung is ready would freeze a stale verdict.
     lazy: false
+    # The timeout stays above the implicit 5000ms because a WARP rung can answer this
+    # probe late while still carrying traffic; fallback pays it only for a dead rung.
+    # Fallback ignores `tolerance`, and `max-failed-times` never fires for direct members.
     timeout: 12000
     expected-status: 200
 
@@ -96,8 +97,8 @@ proxy-groups:
     # Rung 1 is only demoted by a probe, and `lazy` would skip probes while `vpn` is idle,
     # leaving a stale verdict no traffic can correct.
     lazy: false
-    # Use a neutral 204 probe: an Anthropic-specific check can mark every provider
-    # node dead while ordinary VPN traffic still works.
+    # Use a neutral connectivity probe: an Anthropic-specific probe can leave every
+    # provider node marked dead while ordinary VPN traffic still works.
     expected-status: 204
 
   - name: VPN-ALL-AUTO
@@ -116,29 +117,33 @@ proxy-groups:
     # killswitch when no provider node is available.
     empty-fallback: REJECT
 
-  - name: VPN-DE
-    type: url-test
+  # No helper is currently verified to make Cloudflare WARP exit outside RU; all
+  # available non-RU provider nodes still produced loc=RU. Keep WARP-FOREIGN fail-closed
+  # (REJECT, never COMPATIBLE) until a verified non-RU helper is added here.
+  - name: VPN-HELPER
+    type: select
     use:
       - stable
-    # WARP-DE dials through a German provider node so Cloudflare tags the handshake
-    # with that region. The filter is node-name based; update it when `stable` rotates.
-    filter: "GEO:DE.*rkp-channel-715-017"
-    url: "https://browser.yandex.ru/generate_204"
-    interval: 60
-    timeout: 1000
-    tolerance: 150
-    lazy: false
-    expected-status: 204
-    max-failed-times: 1
+    filter: "DISABLED_NO_VERIFIED_NONRU_HELPER"
+    exclude-filter: "GEO:RU"
     empty-fallback: REJECT
 
-  - name: PC-192.168.1.3
+  - name: PC
     type: select
     proxies:
       - PASS
       - WARP
       - DIRECT
-      - WARP-DE
+      - WARP-FOREIGN
+      - VPN
+
+  - name: NOTEBOOK
+    type: select
+    proxies:
+      - PASS
+      - WARP
+      - DIRECT
+      - WARP-FOREIGN
       - VPN
 
 rule-providers:
@@ -179,7 +184,9 @@ rule-providers:
     format: text
 
 rules:
-  - SRC-IP-CIDR,192.168.1.3/32,PC-192.168.1.3
+  # BEGIN pc-warp-follow managed rules
+  - SRC-IP-CIDR,192.168.1.3/32,PC
+  # END pc-warp-follow managed rules
   # Keep ru.byesu.com out of the vpn wildcard; it resolves to the working direct host.
   - DOMAIN,ru.byesu.com,DIRECT
   - RULE-SET,vpn,VPN

@@ -4,8 +4,9 @@
 
 | repo path | router path | role | state |
 | --- | --- | --- | --- |
-| `murmur/config.yaml` | `/etc/murmur/config.yaml` | Main murmur static config. Repo snapshot still holds the earlier `awg`-based version; router active config (2026-12-29) uses `WARP-DE` MASQUE via `VPN-DE`, `VPN-ALL-AUTO`, and the `PC-192.168.1.3` group, with no `awg` interfaces, and carries MASQUE key material not stored in the repo | static |
-| `murmur/init.d` | `/etc/init.d/murmur` | Procd service script | static |
+| `murmur/config.yaml` | `/etc/murmur/config.yaml` | Sanitized current murmur config: `WARP-FOREIGN` MASQUE hybrid with `socks5h://FI@192.168.1.2:1081`, `PC`/`NOTEBOOK` selectors, `VPN`/`WARP` groups. WARP MASQUE keys are `<warp-private-key>` / `<warp-public-key>` placeholders; live keys stay on the router | static |
+| `murmur/README.md` | `(repo only)` | Active routing snapshot and psiphon helper notes | docs |
+| `murmur/init.d` | `/etc/init.d/murmur` | Procd service script (`--watch-config`, `nofile 4096`) | static |
 | `murmur/config` | `/etc/config/murmur` | UCI service settings for murmur (`ifaces 'wan'` on the router) | static |
 | `pbr` | `/etc/init.d/pbr` | Regenerates the rule files and the TPROXY IP set; the proxy reloads the files itself | static |
 | `proxy-ctl.sh` | `/root/proxy-ctl.sh` | Admin helper: status, check, restart, refresh | static |
@@ -48,6 +49,7 @@ files remain in git history (`git log --all -- mihomo/`).
 | `pbr` | TPROXY IP set | `https://raw.githubusercontent.com/labi-le/domains.lst/refs/heads/main/custom-ip-warp.txt` | Manual IP ranges for WARP; currently empty after direct shaping disappeared |
 | `murmur` | proxy-provider | `http://192.168.1.2:7008/stable.txt` | Pre-filtered node list from the sub-preprocessor |
 | `murmur` | provider health check | `http://cp.cloudflare.com/generate_204` | Health check for nodes in `stable` |
-| `murmur` | URL test | `https://browser.yandex.ru/generate_204` | Probe URL for `VPN-ALL-AUTO` and `VPN-DE` |
-| `murmur` | fallback health | `https://platform.claude.com/` | Probe URL for the `VPN` group |
-| `murmur` | fallback health | `http://captive.apple.com/` | Off-net probe URL for the `WARP` group |
+| `murmur` | URL test | `http://cp.cloudflare.com/generate_204` | Probe URL for `VPN-ALL-AUTO` and `VPN` |
+| `murmur` | fallback health | `https://example.com/` | Probe URL for the `WARP` group |
+| `murmur` | helper | `socks5h://FI@192.168.1.2:1081` | `psiphon-proxy` SOCKS5 handshake helper for `WARP-FOREIGN` (`https://github.com/labi-le/psiphon-proxy`) |
+| `murmur` | MASQUE edge | `162.159.198.2:443` | Cloudflare WARP MASQUE gateway for `WARP-FOREIGN` |
